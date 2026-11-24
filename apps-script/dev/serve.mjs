@@ -17,7 +17,7 @@ seed(gas);
 
 const rpcFunctions = new Set([
   'checkInByCode', 'teacherBoot', 'saveGradeFolder', 'startSession', 'teacherTick',
-  'extendSession', 'closeSession', 'sessionRoster', 'teacherMark', 'applyTopUp',
+  'sessionRoster', 'teacherMark', 'applyTopUp',
   'createDemoBook', 'setup', 'clearTestSessions', 'syncLive',
 ]);
 

@@ -1,4 +1,5 @@
-const DEFAULT_OPTIONS_ = { durationMin: 5, rotateSec: 20, lateAfterMin: 0 };
+// 第七輪起沒有「開放幾分鐘」：場次開到當天台北 24:00（規格 5.6 第 2 點）。舊的已存設定裡的 durationMin 讀到就略過。
+const DEFAULT_OPTIONS_ = { rotateSec: 20, lateAfterMin: 0 };
 // 指令碼屬性的快照：一次執行（一個網頁請求或一次老師操作）只讀一次，之後都從這裡拿。
 // 讀寫屬性每次約 0.05–0.15 秒（2026-11-24 實測），老師頁開機原本要讀三十幾次。
 // 等過鎖、睡過、或隔了一段時間要再確認場次狀態之前，先呼叫 staleProps_() 讓它重讀。
@@ -18,12 +19,20 @@ function doGet(e) {
       .setTitle('課堂點名').addMetaTag('viewport', 'width=device-width, initial-scale=1');
   }
 
+  const viaQr = params.s !== undefined || params.k !== undefined;
+  // from 只接受 'switch'（「用東華帳號簽到」按鈕帶的），其他值一律當成沒帶（規格 5.6 第 10 點）。
+  const from = params.from === 'switch' ? 'switch' : '';
   let result = studentResult_(sidFromEmail_(email) ? 'manual' : 'unauthorized');
-  if (params.s !== undefined || params.k !== undefined) {
+  if (viaQr) {
     result = studentRequest_(() => checkInForSession_(email, params.s, params.k));
   }
   // 非東華帳號：附上「用東華帳號簽到」按鈕要去的網址（帶東華網域，Google 會挑或要求登入東華帳號）。
-  if (result.kind === 'unauthorized') result.switchUrl = switchUrl_(params);
+  if (result.kind === 'unauthorized') {
+    result.switchUrl = switchUrl_(params);
+    // 按過那顆按鈕回來還是認不出來：學生頁改講「請舉手找老師補登」。
+    if (from === 'switch') result.switchFailed = true;
+  }
+  logStudent_(viaQr ? 'qr' : 'page', result.kind, email, from, viaQr ? params.s : '');
   const page = HtmlService.createTemplateFromFile('Student');
   page.initialResult = result;
   return page.evaluate().setTitle('課堂簽到')
@@ -31,8 +40,10 @@ function doGet(e) {
 }
 
 function checkInByCode(code) {
-  return studentRequest_(() => {
-    const email = activeEmail_();
+  let email = '';
+  let matchedId = '';
+  const result = studentRequest_(() => {
+    email = activeEmail_();
     const sid = sidFromEmail_(email);
     if (!sid) return studentResult_('unauthorized');
 
@@ -40,7 +51,10 @@ function checkInByCode(code) {
     const open = openSessions_().filter(s => sessionPhase_(s, now) === 'open');
     const matches = open.filter(s => checkCode_(code, s, now, hmac_).ok);
     if (matches.length > 1) return studentResult_('ambiguous');
-    if (matches.length === 1) return recordStudentCheckin_(matches[0], email, sid, '手動碼');
+    if (matches.length === 1) {
+      matchedId = matches[0].id;
+      return recordStudentCheckin_(matches[0], email, sid, '手動碼');
+    }
     if (!open.length) return studentResult_('closed');
 
     let available = false;
@@ -49,17 +63,48 @@ function checkInByCode(code) {
     });
     return studentResult_(available ? 'wrong' : 'rateLimited');
   });
+  logStudent_('code', result.kind, email, '', matchedId);
+  return result;
+}
+
+// 學生每一次請求記一行診斷（規格 5.6 第 9 點）：有人說登入了還是簽不到時，從執行項目頁看他拿到哪一種結果。
+// 只記帳號種類與場次 ID 前 8 碼，不記 email、學號、姓名。記錄失敗不影響簽到。
+function logStudent_(via, kind, email, from, sessionId) {
+  try {
+    const address = String(email || '').trim().toLowerCase();
+    const acct = !address ? 'none' : address.endsWith(ALLOWED_DOMAIN) ? 'ndhu' : 'other';
+    // 只有長得像場次 ID（UUID）的才記前 8 碼。網址上的 s 是使用者可以亂填的，填成學號也不能被記下來（立霧複驗）。
+    const id = typeof sessionId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId) ? sessionId.slice(0, 8) : '';
+    console.log(JSON.stringify({ ev: 'student', via, kind: String(kind || ''), acct, from: from || '', ses: id }));
+  } catch (err) {
+    // 診斷紀錄只是輔助。
+  }
 }
 
 function teacherBoot() {
   requireTeacher_();
   const toRecover = openSessions_().concat(recentSessions_())
-    .filter(s => s.logPending || sessionPhase_(s, Date.now()) === 'expired');
+    .filter(s => s.logPending || (s.liveStopped && s.status === 'open') ||
+      sessionPhase_(s, Date.now()) === 'expired');
   if (toRecover.length) {
     locked_(() => toRecover.forEach(s => {
-      const fresh = requiredSession_(s.id);
-      if (sessionPhase_(fresh, Date.now()) === 'expired') closeSessionLocked_(fresh);
-      else if (fresh.logPending) finishSessionUpdate_(fresh);
+      // 前面收場次時，「之前的點名」超過 12 場會把最舊的清掉；清掉的就跳過，不能讓老師頁載不起來（立霧複驗）。
+      const fresh = readSession_(s.id);
+      if (!fresh) return;
+      if (sessionPhase_(fresh, Date.now()) === 'expired') {
+        collectSessionLocked_(fresh);
+        return;
+      }
+      if (fresh.liveStopped) {
+        // 第七輪沒有「結束點名」可以補寫了：老師重新載入這一頁，就讓停掉的即時寫入再試一次。
+        // 成績簿還是對不上的話，下一次背景同步會再停下來並顯示原因。
+        fresh.liveStopped = false;
+        fresh.liveFails = 0;
+        fresh.liveError = '';
+        storeSession_(fresh);
+      }
+      if (fresh.logPending) finishSessionUpdate_(fresh);
     }));
   }
   const closed = recentSessions_();
@@ -133,12 +178,14 @@ function startSession(bookId, opts) {
   return locked_(() => {
     const course = courseCatalog_().courses.find(item => item.id === bookId);
     if (!course) throw new Error(bi_('請選擇成績簿清單中的課程。', 'Choose a course from the gradebook list.'));
+    // 一門課一天一場（規格 5.6 第 1 點）：今天已經開著就回到那一場（沿用原本的 QR 秒數與遲到分鐘）；
+    // 昨天以前的、或已經過期的，先收起來再開新的。
     const existing = openSessions_().find(s => s.bookId === bookId);
     if (existing) {
-      if (sessionPhase_(existing, Date.now()) === 'open') {
-        throw new Error(bi_('這門課已經有一場點名。', 'This course already has an open roll call.'));
+      if (existing.date === taipeiDate_(Date.now()) && sessionPhase_(existing, Date.now()) === 'open') {
+        return sessionView_(existing);
       }
-      closeSessionLocked_(existing);
+      collectSessionLocked_(existing);
     }
 
     const log = logBook_(true);
@@ -152,8 +199,8 @@ function startSession(bookId, opts) {
       warnings.push(bi_('成績簿沒有今天這一欄，照樣可以點名，結果只留在紀錄表。',
         'The gradebook has no column for today. Roll call still works; results stay in the roll-call log.'));
     } else if (initial.kind === 'occupied') {
-      warnings.push(bi_('今天這欄已經有資料，結束時不會覆蓋。',
-        'Today’s column already has data. It will not be overwritten when roll call ends.'));
+      warnings.push(bi_('今天這欄已經有資料：簽到的人會補成 1，其他格子不動。',
+        'Today’s column already has data. Students who check in will be set to 1; other cells stay as they are.'));
     }
     if (roster.dup.length) {
       warnings.push(bi_('名冊有重複學號，簽到與寫入以第一筆為準。',
@@ -166,7 +213,7 @@ function startSession(bookId, opts) {
       bookName: course.name,
       date,
       openedAtMs: now,
-      closesAtMs: now + settings.durationMin * 60000,
+      closesAtMs: taipeiDayEndMs_(now),
       rotateSec: settings.rotateSec,
       lateAfterMin: settings.lateAfterMin,
       secret: Utilities.getUuid() + Utilities.getUuid(),
@@ -177,9 +224,9 @@ function startSession(bookId, opts) {
       checkinStartRow: log.getSheetByName('簽到').getLastRow() + 1,
       logStartRow: log.getSheetByName('場次').getLastRow() + 1,
       warning: warnings.join('\n'),
-      // 當天那一欄整欄空白，這一場就邊點名邊寫成績簿（2026-11-24 Ted：immediate update google sheet）。
-      // 欄位不存在或已經有資料，照舊：不即時寫，結束時也不覆蓋。
-      live: initial.kind === 'fill',
+      // 找得到當天那一欄就邊點名邊寫成績簿（第七輪起不再要求整欄空白，規格 5.6 第 4 點）。
+      // 只會把出席的人寫成 1、老師取消的寫成 0，不再整欄補 0，所以原本就有資料的欄不會被蓋掉。
+      live: initial.kind !== 'missing',
       liveSig: liveSignature_(roster.list, {}, new Set()),
       liveSynced: 0,
     };
@@ -198,7 +245,7 @@ function teacherTick(sessionId) {
   requireTeacher_();
   const session = requiredSession_(sessionId);
   if (sessionPhase_(session, Date.now()) === 'expired') {
-    return locked_(() => closeSessionLocked_(requiredSession_(sessionId)));
+    return locked_(() => collectSessionLocked_(requiredSession_(sessionId)));
   }
   return sessionView_(session);
 }
@@ -245,15 +292,15 @@ function liveSync_(session) {
     session.mismatches = [];
   } catch (err) {
     // 成績簿被改動（欄位、名冊、格子內容）就停掉這一場的即時寫入；偶發的讀寫錯誤連續三次才停。
-    // 停掉不影響簽到，結束點名時仍會做一次完整的寫入與回讀。
+    // 停掉不影響簽到。老師重新載入老師頁會再試一次（teacherBoot）；隔天收這一場時也會照紀錄補寫。
     session.liveFails = (session.liveFails || 0) + 1;
     if (err.rollcallWrite || session.liveFails >= 3) {
       session.liveStopped = true;
       session.liveError = [
         err.rollcallWrite ? err.message
           : bi_('即時寫入成績簿時發生錯誤。', 'Something went wrong while updating the gradebook live.'),
-        bi_('即時寫入已停止，簽到照常；結束點名時會再寫一次。',
-          'Live update has stopped. Check-in still works; the gradebook is written again when roll call ends.'),
+        bi_('即時寫入已停止，簽到照常；重新整理這一頁會再試一次，隔天開老師頁時也會補寫。',
+          'Live update has stopped. Check-in still works. Reload this page to try again; the gradebook is also updated when you open this page on a later day.'),
       ].join('\n');
     }
   }
@@ -261,24 +308,7 @@ function liveSync_(session) {
   return summary_(roster, present).present;
 }
 
-function extendSession(sessionId, minutes) {
-  requireTeacher_();
-  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 180) {
-    throw new Error(bi_('延長時間請輸入 1 到 180 分鐘。', 'Extension must be 1 to 180 minutes.'));
-  }
-  return locked_(() => {
-    const session = requiredSession_(sessionId);
-    if (sessionPhase_(session, Date.now()) !== 'open') return closeSessionLocked_(session);
-    session.closesAtMs += minutes * 60000;
-    finishSessionUpdate_(session);
-    return sessionView_(session);
-  });
-}
-
-function closeSession(sessionId) {
-  requireTeacher_();
-  return locked_(() => closeSessionLocked_(requiredSession_(sessionId)));
-}
+// 第七輪拿掉 extendSession、closeSession：沒有時間限制、也沒有結束按鈕（規格 5.6 第 2 點）。
 
 function sessionRoster(sessionId) {
   requireTeacher_();
@@ -308,7 +338,7 @@ function teacherMark(sessionId, sid, present) {
   if (typeof present !== 'boolean') throw new Error(bi_('請選擇出席或未到。', 'Choose present or absent.'));
   return locked_(() => {
     const session = requiredSession_(sessionId);
-    if (sessionPhase_(session, Date.now()) === 'expired') closeSessionLocked_(session);
+    if (sessionPhase_(session, Date.now()) === 'expired') collectSessionLocked_(session);
     let roster = rosterFor_(session);
     let student = roster.find(person => person.sid === normSid_(sid));
     if (!student) {
@@ -334,7 +364,8 @@ function teacherMark(sessionId, sid, present) {
     }
     const presentRecords = presentSet_(readCheckins_(session, log));
     session.presentCount = summary_(roster, presentRecords).present;
-    if (written === 'filled' || written === 'topped') {
+    // 收起來之後（live）與舊版結束的場次（filled、topped）：只改這一位學生那一格（規格 5.6 第 6 點）。
+    if (written === 'live' || written === 'filled' || written === 'topped') {
       writeAttempt_(session, () => {
         const grade = readGrade_(session.bookId, session.date);
         const current = rosterFromRows_(grade.rows).list.find(person => person.sid === student.sid);
@@ -539,18 +570,16 @@ function courseCatalog_() {
 }
 
 function options_(opts) {
+  // 舊版存的設定與舊版老師頁送來的參數可能帶 durationMin：不再使用，直接略過。
   const settings = Object.assign({}, DEFAULT_OPTIONS_, opts);
-  const { durationMin, rotateSec, lateAfterMin } = settings;
-  if (!Number.isInteger(durationMin) || durationMin < 1 || durationMin > 180) {
-    throw new Error(bi_('開放時間請輸入 1 到 180 分鐘。', 'Open time must be 1 to 180 minutes.'));
-  }
+  const { rotateSec, lateAfterMin } = settings;
   if (![0, 20, 60].includes(rotateSec)) {
     throw new Error(bi_('請選擇 QR 的輪換秒數。', 'Choose how often the QR refreshes.'));
   }
   if (!Number.isSafeInteger(lateAfterMin) || lateAfterMin < 0) {
     throw new Error(bi_('遲到分鐘數請輸入非負整數。', 'Late-after minutes must be 0 or a positive whole number.'));
   }
-  return { durationMin, rotateSec, lateAfterMin };
+  return { rotateSec, lateAfterMin };
 }
 
 function readOptions_() {
@@ -776,10 +805,11 @@ function serviceUrl_() {
 function switchUrl_(params) {
   const base = publicUrls_(serviceUrl_()).domain;
   // 只帶回格式單純的 s、k，不讓人用這顆按鈕組出別的網址。
+  // from=switch：按過這顆按鈕回來還是認不出來時，學生頁改顯示另一段說明（規格 5.6 第 10 點）。
   const query = ['s', 'k']
     .filter(key => typeof params[key] === 'string' && /^[\w-]{1,100}$/.test(params[key]))
-    .map(key => key + '=' + encodeURIComponent(params[key])).join('&');
-  return query ? base + (base.includes('?') ? '&' : '?') + query : base;
+    .map(key => key + '=' + encodeURIComponent(params[key])).concat('from=switch').join('&');
+  return base + (base.includes('?') ? '&' : '?') + query;
 }
 
 function studentResult_(kind, details) {
@@ -787,6 +817,7 @@ function studentResult_(kind, details) {
     manual: '請輸入投影幕上的 6 碼。',
     unauthorized: '請改用東華 Google 帳號登入。',
     closed: '這場點名已經結束。',
+    stale: '這個連結是舊的，請輸入投影幕上的 6 碼。',
     wrong: 'QR 過期了，請重新掃投影幕上的 QR，或輸入目前顯示的 6 碼。',
     duplicate: '你已經簽到了。',
     cancelled: '老師已將你這堂改為未到，請當面找老師。',
@@ -809,7 +840,11 @@ function studentRequest_(request) {
   }
 }
 
+// 掃到的是已收起來或不存在的場次（規格 5.6 第 8 點）：現在還有別場開著，就請學生改輸入投影幕上的 6 碼（stale），
+// 不累計打錯次數；完全沒有開著的場次才說「這場點名已經結束」。
 function closedResult_(session) {
+  const now = Date.now();
+  if (openSessions_().some(s => sessionPhase_(s, now) === 'open')) return studentResult_('stale');
   return studentResult_('closed', session ? {
     closesAtMs: session.closesAtMs,
     closeTime: taipeiTime_(session.closesAtMs),
@@ -842,10 +877,16 @@ function recordStudentCheckin_(session, email, sid, source) {
   if (typeof remembered === 'number') {
     return studentResult_('duplicate', Object.assign(details, { time: taipeiTime_(remembered) }));
   }
+  let roster = Array.isArray(cached[rosterKey]) ? cached[rosterKey] : null;
   if (remembered === 'notInRoster') {
-    return studentResult_(isTeacher_(email) ? 'teacherTest' : 'notInRoster');
+    // 立霧複驗（第七輪）：場次現在開一整天。先前掃的時候不在名冊、老師之後把人加進成績簿，重掃要簽得進去。
+    // 這條路只有名冊外的人重掃才會走到，所以直接重讀一次成績簿的名冊；還是不在就照舊回覆、不再記一筆。
+    roster = rosterFor_(session, true);
+    if (!roster.some(person => person.sid === sid)) {
+      return studentResult_(isTeacher_(email) ? 'teacherTest' : 'notInRoster');
+    }
   }
-  const roster = Array.isArray(cached[rosterKey]) ? cached[rosterKey] : rosterFor_(session);
+  if (!roster) roster = rosterFor_(session);
   const student = roster.find(person => person.sid === sid);
   if (!student && isTeacher_(email)) return studentResult_('teacherTest');
 
@@ -894,7 +935,11 @@ function recordWrongCode_(id, sid) {
   return count + 1 > 10;
 }
 
-function closeSessionLocked_(session) {
+// 把過期的場次收起來（第七輪取代原本的「結束點名」，規格 5.6 第 5 點）。呼叫的人要先拿到指令碼鎖。
+// 過了當天台北 24:00 的場次才會走到這裡：狀態改 closed、照即時寫入同一套規則做最後一次同步
+// （出席→1、老師取消→0，其他格子不動，不補 0、不睡 2.5 秒），再把人數與結果寫回「場次」那一列。
+// 重複呼叫不重複寫：已經 closed 就只補場次摘要。
+function collectSessionLocked_(session) {
   if (session.status !== 'open') {
     if (session.logPending) finishSessionUpdate_(session);
     return sessionView_(session);
@@ -904,55 +949,31 @@ function closeSessionLocked_(session) {
   const open = idList_('open_ids').filter(id => id !== session.id);
   const recent = [session.id].concat(idList_('recent_ids').filter(id => id !== session.id));
   writeAttempt_(session, () => {
-    Utilities.sleep(2500);
-    const grade = readGrade_(session.bookId, session.date);
     const log = sessionLogBook_(session);
     const checkins = readCheckins_(session, log);
     const present = presentSet_(checkins);
+    const cancelled = cancelledSids_(checkins);
+    const grade = readGrade_(session.bookId, session.date);
     const roster = rosterFromRows_(grade.rows).list;
     cacheRoster_(session, roster);
     const counts = summary_(roster, present);
     session.rosterCount = counts.total;
     session.presentCount = counts.present;
-    const plan = planColumnWrite_(grade.header, grade.rows, session.date, present);
     session.upgradeCount = 0;
-    session.keptManual = 0;
-    // 即時寫入的場次：這一欄上已經有我們自己寫的 1（與老師取消的 0），不算「已經有資料」。
-    const ownColumn = plan.kind === 'occupied' && session.live;
-    if (plan.kind !== 'fill' && !ownColumn) {
-      session.written = plan.kind;
-      if (plan.kind === 'occupied') session.upgradeCount = topUpRows_(grade, plan, present).length;
+    if (grade.col < 0) {
+      session.written = 'missing';
       return '';
     }
-
-    let blocked = [];
-    if (ownColumn) {
-      // 把這一欄補完整：出席 1、老師取消 0、其餘空白補 0；老師自己在試算表填的 1 與其他內容不動。
-      const final = liveChanges_(grade.rows, grade.col, roster, present, cancelledSids_(checkins), true);
-      writeGradeColumn_(session, grade, final.changes, 'live');
-      session.keptManual = final.kept;
-      session.liveSynced = final.ones;
-      blocked = final.blocked;
-    } else {
-      const changes = roster.map(({ row }) => ({ row, value: plan.values[row][0] }));
-      writeGradeColumn_(session, grade, changes, 'fill');
-    }
-    const latest = presentSet_(readCheckins_(session, log));
-    session.presentCount = summary_(roster, latest).present;
-    const arrivals = Object.fromEntries(Object.entries(latest).filter(([sid]) => !hasAttendance_(present, sid)));
-    if (roster.some(({ sid }) => hasAttendance_(arrivals, sid))) {
-      const current = readGrade_(session.bookId, session.date);
-      if (current.col !== grade.col) {
-        throw gradeWriteError_(bi_('成績簿的日期欄已變更，已停止補收。',
-          'The date column in the gradebook has changed. Late check-ins were not added.'));
-      }
-      writeTopUp_(session, current, arrivals);
-    }
-    session.written = 'filled';
-    if (!blocked.length) return '';
-    session.mismatches = blocked.map(row => row + 2);
-    return bi_('這一欄有 ' + blocked.length + ' 格已經是別的內容，沒有覆蓋，請核對。',
-      blocked.length + ' cell(s) in this column already held other content and were left as is. Please check.');
+    const plan = liveChanges_(grade.rows, grade.col, roster, present, cancelled, false);
+    writeGradeColumn_(session, grade, plan.changes, 'live');
+    session.liveSig = liveSignature_(roster, present, cancelled);
+    session.liveSynced = plan.ones;
+    session.liveBlocked = plan.blocked.length;
+    session.written = 'live';
+    if (!plan.blocked.length) return '';
+    session.mismatches = plan.blocked.map(row => row + 2);
+    return bi_('這一欄有 ' + plan.blocked.length + ' 格已經是別的內容，沒有覆蓋，請核對。',
+      plan.blocked.length + ' cell(s) in this column already held other content and were left as is. Please check.');
   }, { open_ids: JSON.stringify(open), recent_ids: JSON.stringify(recent.slice(0, 12)) });
   finishSessionUpdate_(session);
   recent.slice(12).forEach(id => deleteProp_('sess_' + id));

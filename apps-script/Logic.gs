@@ -21,6 +21,16 @@ function taipeiTime_(ms) {
   return new Date(ms + TAIPEI_OFFSET_MS).toISOString().slice(11, 19);
 }
 
+/**
+ * 嚴格大於 nowMs 的第一個台北 00:00（毫秒）。場次開到當天台北 24:00 為止（第七輪，規格 5.6 第 2 點）。
+ * 台北沒有日光節約，固定 UTC+8；剛好是 00:00:00.000 的那一刻算新的一天，回隔天的 00:00。
+ */
+function taipeiDayEndMs_(nowMs) {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const local = nowMs + TAIPEI_OFFSET_MS;
+  return local - (((local % DAY_MS) + DAY_MS) % DAY_MS) + DAY_MS - TAIPEI_OFFSET_MS;
+}
+
 function windowIndex_(nowMs, openedAtMs, rotateSec) {
   return rotateSec <= 0 ? 0 : Math.max(0, Math.floor((nowMs - openedAtMs) / (rotateSec * 1000)));
 }

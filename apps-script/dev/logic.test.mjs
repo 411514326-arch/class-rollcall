@@ -53,6 +53,7 @@ function loadLogic() {
       sidFromEmail_: typeof sidFromEmail_ !== 'undefined' ? sidFromEmail_ : undefined,
       taipeiDate_: typeof taipeiDate_ !== 'undefined' ? taipeiDate_ : undefined,
       taipeiTime_: typeof taipeiTime_ !== 'undefined' ? taipeiTime_ : undefined,
+      taipeiDayEndMs_: typeof taipeiDayEndMs_ !== 'undefined' ? taipeiDayEndMs_ : undefined,
       windowIndex_: typeof windowIndex_ !== 'undefined' ? windowIndex_ : undefined,
       codeFromBytes_: typeof codeFromBytes_ !== 'undefined' ? codeFromBytes_ : undefined,
       codeFor_: typeof codeFor_ !== 'undefined' ? codeFor_ : undefined,
@@ -151,6 +152,35 @@ test('taipeiDate_ 與 taipeiTime_：個位數月日時分秒固定補零', () =>
   const ms = Date.UTC(2026, 0, 5, 1, 2, 3, 0); // 2026-01-05T01:02:03.000Z -> 台北 09:02:03
   assert.equal(logic.taipeiDate_(ms), '2026-01-05');
   assert.equal(logic.taipeiTime_(ms), '09:02:03');
+});
+
+// ============================================================================
+// 3b. taipeiDayEndMs_（第七輪，規格 5.6 第 2 點：場次開到當天台北 24:00）
+// ============================================================================
+test('taipeiDayEndMs_：台北 23:59:59.999 回同一天結束的 00:00；剛好 00:00:00.000 回隔天的 00:00（嚴格大於）', () => {
+  const midnight = Date.UTC(2026, 10, 18, 16, 0, 0, 0); // 台北 2026-11-19 00:00:00.000
+  assert.equal(logic.taipeiDayEndMs_(midnight - 1), midnight);
+  assert.equal(logic.taipeiDayEndMs_(midnight), midnight + 86_400_000);
+  assert.equal(logic.taipeiDayEndMs_(midnight + 1), midnight + 86_400_000);
+});
+
+test('taipeiDayEndMs_：UTC 跨日但台北沒跨、台北跨日但 UTC 沒跨、跨年，都以台北日期為準', () => {
+  // UTC 2026-11-18 00:30 ＝ 台北 11-18 08:30 → 台北 11-19 00:00 ＝ UTC 11-18 16:00
+  assert.equal(logic.taipeiDayEndMs_(Date.UTC(2026, 10, 18, 0, 30)), Date.UTC(2026, 10, 18, 16));
+  // UTC 2026-11-17 23:30 ＝ 台北 11-18 07:30（UTC 還在前一天）→ 一樣是 UTC 11-18 16:00
+  assert.equal(logic.taipeiDayEndMs_(Date.UTC(2026, 10, 17, 23, 30)), Date.UTC(2026, 10, 18, 16));
+  // UTC 2026-11-18 17:00 ＝ 台北 11-19 01:00（台北已跨日、UTC 沒有）→ UTC 11-19 16:00
+  assert.equal(logic.taipeiDayEndMs_(Date.UTC(2026, 10, 18, 17)), Date.UTC(2026, 10, 19, 16));
+  // 跨年：UTC 2026-12-31 17:00 ＝ 台北 2027-01-01 01:00 → UTC 2027-01-01 16:00
+  assert.equal(logic.taipeiDayEndMs_(Date.UTC(2026, 11, 31, 17)), Date.UTC(2027, 0, 1, 16));
+  // 回傳值本身一定是台北的 00:00:00，而且跟輸入差不到一天
+  for (const ms of [Date.UTC(2026, 10, 18, 2), Date.UTC(2026, 1, 28, 15, 59, 59, 999), Date.UTC(2028, 1, 29, 12)]) {
+    const end = logic.taipeiDayEndMs_(ms);
+    assert.equal(logic.taipeiTime_(end), '00:00:00');
+    assert.ok(end > ms && end - ms <= 86_400_000);
+    assert.equal(logic.sessionPhase_({ status: 'open', closesAtMs: end }, end - 1), 'open');
+    assert.equal(logic.sessionPhase_({ status: 'open', closesAtMs: end }, end), 'expired');
+  }
 });
 
 // ============================================================================

@@ -1,7 +1,9 @@
 /**
  * 課堂點名網頁：整條流程驗收（洄瀾寫，立霧與秀姑巒不得修改）
  * 對象：Code.gs 透過 dev/gasfake.mjs 假環境跑出來的行為；判準＝內容規格.md 第 5、9 節。
- * 只用假環境的公開介面（makeGas／seed／as／call／page／sheet／setNow／advance／setLockAvailable／props）。
+ * 只用假環境的公開介面（makeGas／seed／as／call／page／sheet／setNow／advance／setLockAvailable／props／logs）。
+ * 第七輪（2026-11-24，規格 5.6「不再結束點名」）：拿掉 closeSession／extendSession、不補 0；
+ * 原本「結束」的測試改成「過了台北 24:00 被收起來」（collect）。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,10 +12,12 @@ import { seed } from './seed.mjs';
 
 const NOW = Date.UTC(2026, 10, 18, 2, 0, 0);   // 台北 2026-11-18 10:00:00
 const TODAY = '2026-11-18';
+const MIDNIGHT = Date.UTC(2026, 10, 18, 16, 0, 0);   // 台北 2026-11-19 00:00:00＝今天這一場過期的那一刻
+const DAY = 86_400_000;
 const SERVICE_URL = 'http://127.0.0.1:8918/';
 const TEACHER_FUNCTIONS = [
-  'teacherBoot', 'saveGradeFolder', 'startSession', 'teacherTick', 'extendSession',
-  'closeSession', 'sessionRoster', 'teacherMark', 'applyTopUp', 'createDemoBook', 'setup', 'clearTestSessions',
+  'teacherBoot', 'saveGradeFolder', 'startSession', 'teacherTick',
+  'sessionRoster', 'teacherMark', 'applyTopUp', 'createDemoBook', 'setup', 'clearTestSessions',
   'syncLive',
 ];
 
@@ -36,8 +40,17 @@ function pageResult(html) {
 
 const scan = (gas, sid, session, code = session.code) =>
   pageResult(gas.as(mail(sid)).page({ s: session.id, k: code }));
-const start = (gas, bookId, opts = { durationMin: 5, rotateSec: 20, lateAfterMin: 0 }) =>
+const start = (gas, bookId, opts = { rotateSec: 20, lateAfterMin: 0 }) =>
   gas.as(TEACHER).call('startSession', bookId, opts);
+// 把時鐘撥到這一場那天的台北 24:00 之後，讓老師頁的輪詢把它收起來（規格 5.6 第 5 點）。
+const collect = (gas, session) => {
+  gas.setNow(Math.max(gas.now(), session.closesAtMs + 60_000));
+  return gas.as(TEACHER).call('teacherTick', session.id);
+};
+const sync = (gas, session) => gas.as(TEACHER).call('syncLive', session.id);
+const tick = (gas, session) => gas.as(TEACHER).call('teacherTick', session.id);
+const mark = (gas, session, sid, present) => gas.as(TEACHER).call('teacherMark', session.id, sid, present);
+const BLANKS = ['', '', '', '', '', '', '', ''];
 const column = (data, col) => data.slice(1).map((row) => row[col]);
 const without = (data, col) => JSON.stringify(data.map((row) => row.filter((_, i) => i !== col)));
 const logRows = (gas, tab) => gas.sheet(tab).slice(1).filter((row) => row.some((cell) => cell !== '' && cell != null));
@@ -53,7 +66,7 @@ function secretsOf(gas) {
   return found;
 }
 
-test('整條流程：5 人簽到、重複掃、名冊外、校外帳號、過期碼，結束後成績簿當天欄＝5 個 1 其餘 0', () => {
+test('整條流程：5 人簽到、重複掃、名冊外、校外帳號、過期碼，收起來後成績簿當天欄＝5 個 1、其餘留空白', () => {
   const { gas, bookId, grade, col } = fresh();
   const before = without(grade(), col);
   const session = start(gas, bookId);
@@ -89,14 +102,14 @@ test('整條流程：5 人簽到、重複掃、名冊外、校外帳號、過期
   assert.equal(tick.presentCount, 4);
   assert.equal(scan(gas, 'S0000005', tick).kind, 'success');
 
-  const closed = gas.as(TEACHER).call('closeSession', session.id);
+  const closed = collect(gas, session);
   assert.equal(closed.status, 'closed');
-  assert.equal(closed.written, 'filled');
+  assert.equal(closed.written, 'live');
   assert.equal(closed.presentCount, 5);
   assert.equal(closed.rosterCount, 8);
 
-  assert.deepEqual(column(grade(), col), [1, 1, 1, 1, 1, 0, 0, 0]);
-  column(grade(), col).forEach((value) => assert.equal(typeof value, 'number', '寫進成績簿的必須是數字'));
+  assert.deepEqual(column(grade(), col), [1, 1, 1, 1, 1, '', '', ''], '沒簽到的人留空白，不補 0');
+  column(grade(), col).slice(0, 5).forEach((value) => assert.equal(typeof value, 'number', '寫進成績簿的必須是數字'));
   assert.equal(without(grade(), col), before, '當天欄以外的格子（含合計公式、其他日期、學號姓名）一格都不能變');
 
   const checkins = logRows(gas, '簽到');
@@ -108,78 +121,166 @@ test('整條流程：5 人簽到、重複掃、名冊外、校外帳號、過期
   assert.equal(backups.length, 1);
   assert.equal(backups[0][6], '相符');
 
-  assert.equal(scan(gas, 'S0000006', tick).kind, 'closed', '結束後不能再簽');
-  assert.deepEqual(column(grade(), col), [1, 1, 1, 1, 1, 0, 0, 0]);
+  assert.equal(scan(gas, 'S0000006', tick).kind, 'closed', '收起來後、也沒有別場開著：不能再簽');
+  assert.deepEqual(column(grade(), col), [1, 1, 1, 1, 1, '', '', '']);
 
-  // 重複結束不會再寫一次
-  gas.as(TEACHER).call('closeSession', session.id);
+  // 重複收不會再寫一次
+  collect(gas, session);
+  gas.as(TEACHER).call('teacherBoot');
   assert.equal(logRows(gas, '寫入備份').length, 1);
 });
 
-test('當天欄事先有值：結束時一格都不改，補簽只把 0 與空白改成 1、絕不把 1 改成 0', () => {
+test('第七輪 5.6-3：沒簽到的人格子留空白；整個流程沒有任何地方把空白寫成 0（老師取消除外）', () => {
   const { gas, bookId, grade, col } = fresh();
-  const data = grade();
-  data[1][col] = 1;   // S1 已是 1
-  data[2][col] = 0;   // S2 是 0
-  data[4][col] = 0;   // S4 是 0（這次不會來）
-  data[6][col] = 1;   // S6 是 1（這次不會來，不能被改成 0）
-  const beforeAll = JSON.stringify(grade());
-
   const session = start(gas, bookId);
-  assert.match(session.warning, /已經有資料/);
-  for (const sid of ['S0000001', 'S0000002', 'S0000003']) assert.equal(scan(gas, sid, session).kind, 'success');
+  for (const sid of ['S0000001', 'S0000002', 'S0000003']) scan(gas, sid, session);
+  sync(gas, session);
+  gas.advance(1000);
+  mark(gas, session, 'S0000002', false);   // 進行中老師取消
+  sync(gas, session);
+  scan(gas, 'S0000004', session);
+  sync(gas, session);
+  scan(gas, 'S0000005', session);           // 這一位沒輪到背景同步，收起來時才寫
+  collect(gas, session);
+  mark(gas, session, 'S0000007', false);   // 收起來之後老師把沒來的人改成未到
+  mark(gas, session, 'S0000008', true);
 
-  const closed = gas.as(TEACHER).call('closeSession', session.id);
-  assert.equal(closed.written, 'occupied');
-  assert.equal(closed.upgradeCount, 2, 'S2（0）與 S3（空白）可以補成 1');
-  assert.equal(JSON.stringify(grade()), beforeAll, '有值的欄在結束時整張表一格都不能變');
-
-  const topped = gas.as(TEACHER).call('applyTopUp', session.id);
-  assert.equal(topped.written, 'topped');
-  assert.deepEqual(column(grade(), col), [1, 1, 1, 0, '', 1, '', '']);
-  assert.equal(without(grade(), col), without(JSON.parse(beforeAll), col));
+  const cancelled = new Set(['S0000002', 'S0000007']);
+  const sids = grade().slice(1).map((row) => row[0]);
+  const backups = logRows(gas, '寫入備份');
+  assert.ok(backups.length >= 5, `每一次寫入都有備份（${backups.length} 筆）`);
+  for (const row of backups) {
+    const before = JSON.parse(row[4]);
+    const after = JSON.parse(row[5]);
+    before.forEach(([old], i) => {
+      if ((old === '' || old == null) && after[i][0] === 0) {
+        assert.ok(cancelled.has(sids[i]), `${sids[i]} 的空白被寫成 0，但老師沒有取消他`);
+      }
+    });
+    assert.equal(row[6], '相符');
+  }
+  assert.deepEqual(column(grade(), col), [1, 0, 1, 1, 1, '', 0, 1]);
 });
 
-test('成績簿沒有今天這一欄：照樣點名，結束時不寫成績簿', () => {
+test('第七輪 5.6-4：當天欄開場前就有資料——出席者 0／空白→1、原有的 1 保留、文字不覆蓋且回報', () => {
+  const { gas, bookId, grade, col } = fresh();
+  const data = grade();
+  data[1][col] = 1;        // S1 已是 1（這次會來）
+  data[2][col] = 0;        // S2 是 0（會來）
+  data[4][col] = 0;        // S4 是 0（不會來，不動）
+  data[5][col] = '請假';   // S5 是文字（會來，也不能蓋掉）
+  data[6][col] = 1;        // S6 是 1（不會來，不能被改成 0）
+  const before = without(grade(), col);
+
+  const session = start(gas, bookId);
+  assert.equal(session.live, true, '有當天欄就即時寫入，不再要求整欄空白');
+  assert.match(session.warning, /今天這欄已經有資料：簽到的人會補成 1，其他格子不動。/);
+  for (const sid of ['S0000001', 'S0000002', 'S0000003', 'S0000005']) assert.equal(scan(gas, sid, session).kind, 'success');
+
+  const synced = sync(gas, session);
+  assert.equal(synced.liveError, '');
+  assert.equal(synced.liveBlocked, 1, '投影頁照舊講有幾格沒寫');
+  assert.deepEqual(column(grade(), col), [1, 1, 1, 0, '請假', 1, '', '']);
+
+  const closed = collect(gas, session);
+  assert.equal(closed.written, 'live');
+  assert.equal(closed.upgradeCount, 0, '新場次不會出現補簽按鈕');
+  assert.deepEqual(closed.mismatches, [6], '告訴老師是試算表第幾列沒寫');
+  assert.match(closed.error, /1 格已經是別的內容/);
+  assert.deepEqual(column(grade(), col), [1, 1, 1, 0, '請假', 1, '', '']);
+  assert.equal(without(grade(), col), before);
+});
+
+test('成績簿沒有今天這一欄：照樣點名，收起來時不寫成績簿', () => {
   const { gas, bookId, grade, col } = fresh();
   grade()[0][col] = '2026-11-20';
   const beforeAll = JSON.stringify(grade());
 
   const session = start(gas, bookId);
   assert.match(session.warning, /沒有今天這一欄/);
+  assert.equal(session.live, false);
   assert.equal(scan(gas, 'S0000001', session).kind, 'success');
-  const closed = gas.as(TEACHER).call('closeSession', session.id);
+  assert.equal(sync(gas, session), null);
+  const closed = collect(gas, session);
   assert.equal(closed.written, 'missing');
   assert.equal(JSON.stringify(grade()), beforeAll);
   assert.equal(logRows(gas, '簽到').length, 1, '簽到紀錄照樣留著');
   assert.equal(logRows(gas, '寫入備份').length, 0);
 });
 
-test('時間到沒人按結束：老師頁下一次輪詢會自動結束並寫入', () => {
+test('第七輪 5.6-2／5：開到台北 24:00；過了之後 teacherBoot 收起來（written=live、不補 0、場次列更新），重複呼叫不重複寫', () => {
   const { gas, bookId, grade, col } = fresh();
   const session = start(gas, bookId);
+  assert.equal(session.closesAtMs, MIDNIGHT, '場次開到當天台北 24:00');
   assert.equal(scan(gas, 'S0000007', session).kind, 'success');
-  gas.advance(5 * 60_000 + 1);
-  assert.equal(scan(gas, 'S0000008', session).kind, 'closed');
-  const tick = gas.as(TEACHER).call('teacherTick', session.id);
-  assert.equal(tick.status, 'closed');
-  assert.equal(tick.written, 'filled');
-  assert.deepEqual(column(grade(), col), [0, 0, 0, 0, 0, 0, 1, 0]);
+  gas.advance(3 * 60 * 60_000);   // 三小時後照樣能簽，沒有時間限制
+  const later = tick(gas, session);
+  assert.equal(later.status, 'open');
+  assert.equal(scan(gas, 'S0000008', later).kind, 'success');
+  gas.setNow(MIDNIGHT - 1);        // 台北 23:59:59.999 還收
+  const lastTick = tick(gas, session);
+  assert.equal(scan(gas, 'S0000001', lastTick).kind, 'success');
+  gas.setNow(MIDNIGHT);            // 00:00:00.000 起不收
+  assert.equal(scan(gas, 'S0000002', lastTick).kind, 'closed');
+  assert.deepEqual(column(grade(), col), BLANKS, '沒有人呼叫 syncLive，成績簿還沒動');
+
+  gas.advance(8 * 60 * 60_000);   // 隔天早上老師打開老師頁
+  const boot = gas.as(TEACHER).call('teacherBoot');
+  assert.deepEqual(boot.openSessions, []);
+  const view = boot.closedSessions.find((s) => s.id === session.id);
+  assert.equal(view.status, 'closed');
+  assert.equal(view.written, 'live');
+  assert.equal(view.presentCount, 3);
+  assert.deepEqual(column(grade(), col), [1, '', '', '', '', '', 1, 1], '沒簽到的人留空白，不補 0');
+
+  const summary = logRows(gas, '場次');
+  assert.equal(summary.length, 1);
+  assert.equal(summary[0][8], 'closed', '場次列的狀態要更新');
+  assert.equal(summary[0][10], 3, '場次列的簽到人數要更新');
+  assert.equal(summary[0][11], 'live', '場次列的寫入結果要更新');
+  const backups = logRows(gas, '寫入備份').length;
+  assert.equal(backups, 1);
+
+  const snapshot = JSON.stringify(gas.sheet('場次'));
+  gas.as(TEACHER).call('teacherBoot');
+  tick(gas, session);
+  gas.as(TEACHER).call('teacherBoot');
+  assert.equal(logRows(gas, '寫入備份').length, backups, '重複呼叫不重複寫成績簿');
+  assert.equal(JSON.stringify(gas.sheet('場次')), snapshot, '重複呼叫不重複寫場次列');
 });
 
-test('寫入之後老師手動改：只動那一位學生那一格', () => {
+test('第七輪 5.6-5：過期的場次在老師改名單時也會先收起來，再只改那一格', () => {
+  const { gas, bookId, grade, col } = fresh();
+  const session = start(gas, bookId);
+  scan(gas, 'S0000001', session);
+  gas.setNow(MIDNIGHT + 1);
+  const marked = mark(gas, session, 'S0000002', true);
+  assert.equal(marked.status, 'closed');
+  assert.equal(marked.written, 'live', marked.error);
+  assert.deepEqual(column(grade(), col), [1, 1, '', '', '', '', '', '']);
+});
+
+test('收起來之後老師手動改：只動那一位學生那一格', () => {
   const { gas, bookId, grade, col } = fresh();
   const session = start(gas, bookId);
   assert.equal(scan(gas, 'S0000001', session).kind, 'success');
-  gas.as(TEACHER).call('closeSession', session.id);
-  assert.deepEqual(column(grade(), col), [1, 0, 0, 0, 0, 0, 0, 0]);
+  collect(gas, session);
+  assert.deepEqual(column(grade(), col), [1, '', '', '', '', '', '', '']);
   const before = without(grade(), col);
+  const others = () => JSON.stringify(grade().map((row, i) => (i === 1 || i === 8 ? null : row)));
+  const othersBefore = others();
 
-  gas.as(TEACHER).call('teacherMark', session.id, 'S0000008', true);
-  assert.deepEqual(column(grade(), col), [1, 0, 0, 0, 0, 0, 0, 1]);
+  const backups = logRows(gas, '寫入備份').length;
+  const present = gas.as(TEACHER).call('teacherMark', session.id, 'S0000008', true);
+  assert.equal(present.written, 'live');
+  assert.deepEqual(column(grade(), col), [1, '', '', '', '', '', '', 1]);
   gas.as(TEACHER).call('teacherMark', session.id, 'S0000001', false);
-  assert.deepEqual(column(grade(), col), [0, 0, 0, 0, 0, 0, 0, 1]);
+  assert.deepEqual(column(grade(), col), [0, '', '', '', '', '', '', 1]);
   assert.equal(without(grade(), col), before);
+  assert.equal(others(), othersBefore, '其他學生的列一格都沒動');
+  const added = logRows(gas, '寫入備份').slice(backups);
+  assert.equal(added.length, 2, '每改一位留一筆備份');
+  added.forEach((row) => assert.equal(row[6], '相符', '寫完回讀'));
 
   const statuses = logRows(gas, '簽到').map((row) => row[6]);
   assert.deepEqual(statuses, ['準時', '老師補登', '老師取消']);
@@ -196,20 +297,20 @@ test('點名進行中老師手動補登與取消，結束時照最後一筆算',
   gas.advance(1000);
   gas.as(TEACHER).call('teacherMark', session.id, 'S0000001', false);
   gas.advance(1000);
-  gas.as(TEACHER).call('closeSession', session.id);
-  assert.deepEqual(column(grade(), col), [0, 1, 0, 0, 0, 0, 0, 0]);
+  collect(gas, session);
+  assert.deepEqual(column(grade(), col), [0, 1, '', '', '', '', '', ''], '老師取消的寫 0，沒簽到的留空白');
 });
 
 test('遲到設定：超過分鐘數記「遲到」，仍算出席', () => {
   const { gas, bookId, grade, col } = fresh();
-  const session = start(gas, bookId, { durationMin: 10, rotateSec: 0, lateAfterMin: 1 });
+  const session = start(gas, bookId, { rotateSec: 0, lateAfterMin: 1 });
   assert.equal(scan(gas, 'S0000001', session).status, '準時');
   gas.advance(60_001);
   const late = scan(gas, 'S0000002', session);   // rotateSec=0：整場同一個碼
   assert.equal(late.kind, 'success');
   assert.equal(late.status, '遲到');
-  gas.as(TEACHER).call('closeSession', session.id);
-  assert.deepEqual(column(grade(), col), [1, 1, 0, 0, 0, 0, 0, 0]);
+  collect(gas, session);
+  assert.deepEqual(column(grade(), col), [1, 1, '', '', '', '', '', '']);
 });
 
 test('學生身分呼叫任何老師函式都被拒，而且成績簿與紀錄不受影響', () => {
@@ -224,6 +325,8 @@ test('學生身分呼叫任何老師函式都被拒，而且成績簿與紀錄�
   assert.equal(JSON.stringify(grade()), beforeAll);
   assert.equal(gas.as(TEACHER).call('teacherTick', session.id).status, 'open', '學生不能把場次關掉');
   assert.equal(gas.as('someone@gmail.com').call('checkInByCode', session.code).kind, 'unauthorized');
+  // 第七輪：沒有結束按鈕、也不能延長，伺服器端的對外函式一併拿掉（規格 5.6 第 2 點）
+  for (const fn of ['extendSession', 'closeSession']) assert.equal(typeof gas.ctx[fn], 'undefined', `${fn} 應該已拿掉`);
 });
 
 test('回給瀏覽器的資料不含 secret；投影畫面的資料與老師頁原始碼不含學生學號姓名', () => {
@@ -244,7 +347,7 @@ test('回給瀏覽器的資料不含 secret；投影畫面的資料與老師頁�
     gas.as(mail('S0000003')).page({}),
     JSON.stringify(gas.as(mail('S0000004')).call('checkInByCode', 'AAAAAA')),
   ];
-  const closing = JSON.stringify(gas.as(TEACHER).call('closeSession', session.id));
+  const closing = JSON.stringify(collect(gas, session));
   const rosterJson = JSON.stringify(gas.as(TEACHER).call('sessionRoster', session.id));
 
   for (const text of [...projector, ...studentSide, closing, rosterJson]) {
@@ -278,67 +381,68 @@ test('第二輪要求：指令碼鎖被別人佔住時學生照樣簽得進去�
   assert.equal(scan(gas, 'S0000001', session).kind, 'success');
   assert.equal(gas.as(mail('S0000002')).call('checkInByCode', session.code).kind, 'success');
   assert.equal(scan(gas, 'S0000001', session).kind, 'duplicate');
-  assert.throws(() => gas.as(TEACHER).call('closeSession', session.id));
+  gas.setNow(MIDNIGHT + 60_000);
+  assert.throws(() => gas.as(TEACHER).call('teacherBoot'), undefined, '收場次要排鎖');
   gas.setLockAvailable(true);
-  const closed = gas.as(TEACHER).call('closeSession', session.id);
-  assert.equal(closed.written, 'filled');
-  assert.deepEqual(column(grade(), col), [1, 1, 0, 0, 0, 0, 0, 0]);
+  const closed = gas.as(TEACHER).call('teacherBoot').closedSessions.find((s) => s.id === session.id);
+  assert.equal(closed.written, 'live');
+  assert.deepEqual(column(grade(), col), [1, 1, '', '', '', '', '', '']);
 });
 
-test('同一門課同時間只能開一場；延長時間有效', () => {
+test('第七輪 5.6-1：同一天同一本成績簿再按開始，回到同一場（沿用原本的設定）、不新增場次列', () => {
   const { gas, bookId } = fresh();
-  const session = start(gas, bookId);
-  assert.throws(() => start(gas, bookId));
-  gas.advance(4 * 60_000);
-  const extended = gas.as(TEACHER).call('extendSession', session.id, 2);
-  assert.equal(extended.closesAtMs, session.closesAtMs + 120_000);
-  gas.advance(2 * 60_000);   // 原本這時已經過期
-  const tick = gas.as(TEACHER).call('teacherTick', session.id);
-  assert.equal(tick.status, 'open');
-  assert.equal(scan(gas, 'S0000001', tick).kind, 'success');
+  const first = start(gas, bookId, { rotateSec: 20, lateAfterMin: 0 });
+  scan(gas, 'S0000001', first);
+  gas.advance(30 * 60_000);
+  const again = start(gas, bookId, { rotateSec: 60, lateAfterMin: 5 });
+  assert.equal(again.id, first.id, '回到同一場');
+  assert.equal(again.rotateSec, 20, '沿用原本的 QR 秒數');
+  assert.equal(again.lateAfterMin, 0, '沿用原本的遲到分鐘');
+  assert.equal(again.presentCount, 1);
+  assert.equal(logRows(gas, '場次').length, 1, '不新增場次列');
+  assert.deepEqual(JSON.parse(gas.props.get('open_ids')), [first.id]);
+  assert.equal(scan(gas, 'S0000002', again).kind, 'success');
+  assert.equal(tick(gas, first).presentCount, 2);
+});
+
+test('第七輪 5.6-1：昨天開著沒收的場次，今天按開始時先收起來再開新的', () => {
+  const { gas, bookId, grade, col } = fresh();
+  const first = start(gas, bookId);
+  scan(gas, 'S0000001', first);
+  gas.setNow(NOW + DAY);   // 隔天 10:00，老師頁一直沒打開
+  const second = start(gas, bookId);
+  assert.notEqual(second.id, first.id);
+  assert.equal(second.date, '2026-11-19');
+  assert.equal(second.status, 'open');
+  assert.equal(second.live, true, '隔天那一欄也找得到');
+  const boot = gas.as(TEACHER).call('teacherBoot');
+  assert.deepEqual(boot.openSessions.map((s) => s.id), [second.id]);
+  const old = boot.closedSessions.find((s) => s.id === first.id);
+  assert.equal(old.written, 'live');
+  assert.deepEqual(column(grade(), col), [1, '', '', '', '', '', '', '']);
+  assert.deepEqual(column(grade(), col + 1), BLANKS, '新的一場在自己那天的欄，舊的一場不碰它');
+  const rows = logRows(gas, '場次');
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0][8], 'closed');
 });
 
 // ───────── 第三輪（2026-11-18 晚，依秀姑巒唯讀複驗，洄瀾逐條回程式核對後收的五條） ─────────
 
-test('第三輪 #1：日期表頭是日期值或前後帶空白時，開場通過、結束也要寫得進去', () => {
+test('第三輪 #1：日期表頭是日期值或前後帶空白時，開場通過、收起來時也要寫得進去', () => {
   for (const header of [new Date(Date.UTC(2026, 10, 17, 16, 0, 0)), ' 2026-11-18 ']) {
     const { gas, bookId, grade, col } = fresh();
     grade()[0][col] = header;
     const session = start(gas, bookId);
     assert.equal(session.warning, '', '開場不該警告');
     assert.equal(scan(gas, 'S0000001', session).kind, 'success');
-    const closed = gas.as(TEACHER).call('closeSession', session.id);
-    assert.equal(closed.written, 'filled', `表頭 ${String(header)}：${closed.error}`);
-    assert.deepEqual(column(grade(), col), [1, 0, 0, 0, 0, 0, 0, 0]);
+    const closed = collect(gas, session);
+    assert.equal(closed.written, 'live', `表頭 ${String(header)}：${closed.error}`);
+    assert.deepEqual(column(grade(), col), [1, '', '', '', '', '', '', '']);
   }
 });
 
-test('第三輪 #2：結束寫入期間才落地的簽到，寫完後要補進成績簿（只會 0→1）', () => {
-  const { gas, bookId, grade, col } = fresh();
-  const session = start(gas, bookId);
-  assert.equal(scan(gas, 'S0000001', session).kind, 'success');
-  gas.advance(1000);
-
-  const original = gas.ctx.readCheckins_;
-  let calls = 0;
-  gas.ctx.readCheckins_ = (s) => {
-    const rows = original(s);
-    if (++calls === 1) {
-      // 模擬：這位同學在結束前一瞬間通過檢查，但那一列等第一次讀完才落地
-      gas.sheet('簽到').push([new Date(gas.now() - 500), session.id, '假課程・課堂點名', TODAY, 'S0000005', '測試學生 5', '準時', 'QR']);
-    }
-    return rows;
-  };
-  const closed = gas.as(TEACHER).call('closeSession', session.id);
-  gas.ctx.readCheckins_ = original;
-
-  assert.equal(closed.written, 'filled');
-  assert.deepEqual(column(grade(), col), [1, 0, 0, 0, 1, 0, 0, 0]);
-  assert.equal(closed.presentCount, 2);
-  const backups = logRows(gas, '寫入備份');
-  assert.equal(backups.length, 2, '整欄填一次、補收一次，各留一筆備份');
-  backups.forEach((row) => assert.equal(row[6], '相符'));
-});
+// 第三輪 #2（結束時睡 2.5 秒、補收那一瞬間才落地的簽到）第七輪刪除：
+// 收起來只發生在台北 24:00 之後，那時學生端已經不收這一場，而且規格 5.6 第 5 點明訂不睡 2.5 秒。
 
 test('第三輪 #3：老師改成未到之後，學生自己再掃不算數；只有老師補登能改回來', () => {
   const { gas, bookId, grade, col } = fresh();
@@ -361,12 +465,12 @@ test('第三輪 #3：老師改成未到之後，學生自己再掃不算數；�
 
   gas.advance(1000);
   gas.as(TEACHER).call('teacherMark', session.id, 'S0000002', true);
-  gas.as(TEACHER).call('closeSession', session.id);
-  assert.deepEqual(column(grade(), col), [0, 1, 0, 0, 0, 0, 0, 0]);
+  collect(gas, session);
+  assert.deepEqual(column(grade(), col), [0, 1, '', '', '', '', '', '']);
 
   gas.advance(1000);
   gas.as(TEACHER).call('teacherMark', session.id, 'S0000001', true);
-  assert.deepEqual(column(grade(), col), [1, 1, 0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(column(grade(), col), [1, 1, '', '', '', '', '', '']);
 });
 
 test('第三輪 #3（純邏輯）：presentSet_ 以老師的手動決定為準', () => {
@@ -381,14 +485,13 @@ test('第三輪 #3（純邏輯）：presentSet_ 以老師的手動決定為準',
   assert.deepEqual(run(['老師補登', '老師取消', '準時', '老師補登', '老師取消']), []);
 });
 
-test('第三輪 #8：結束很多場之後，指令碼屬性裡的舊場次要清掉', () => {
+test('第三輪 #8：收起很多場之後，指令碼屬性裡的舊場次要清掉', () => {
   const { gas, bookId } = fresh();
   for (let i = 0; i < 16; i++) {
-    const session = start(gas, bookId);
-    gas.advance(1000);
-    gas.as(TEACHER).call('closeSession', session.id);
-    gas.advance(60_000);
+    start(gas, bookId);   // 一天一場；隔天再開會先把前一天的收起來
+    gas.advance(DAY);
   }
+  gas.as(TEACHER).call('teacherBoot');   // 收最後一場
   const kept = [...gas.props.keys()].filter((key) => key.startsWith('sess_'));
   assert.ok(kept.length <= 12, `留了 ${kept.length} 場，最多留最近 12 場`);
   assert.equal(gas.as(TEACHER).call('teacherBoot').closedSessions.length, kept.length);
@@ -416,13 +519,13 @@ test('第三輪收件後洄瀾補：紀錄表在垃圾桶時開場會重建；�
   assert.equal(scan(gas, 'S0000001', session).kind, 'success');
   assert.equal(gas.as(mail('S0000002')).call('checkInByCode', session.code).kind, 'success');
   assert.equal(lookups, 0, '簽到路徑不該呼叫 DriveApp.getFileById');
-  gas.as(TEACHER).call('closeSession', session.id);
   drive.getFileById = original;
 
   const oldId = gas.props.get('LOG_SHEET_ID');
   drive.getFileById(oldId).setTrashed(true);
-  gas.advance(60_000);
+  gas.advance(DAY);   // 隔天開場：先收昨天那一場，再發現紀錄表在垃圾桶
   const next = start(gas, bookId);
+  assert.notEqual(next.id, session.id);
   assert.notEqual(gas.props.get('LOG_SHEET_ID'), oldId, '紀錄表在垃圾桶，開場時要換一份新的');
   assert.equal(scan(gas, 'S0000003', next).kind, 'success');
   assert.equal(logRows(gas, '簽到').length, 1, '新紀錄表只有這一筆');
@@ -450,20 +553,21 @@ test('第四輪：publicUrls_ 把各種 Apps Script 網址整理成「通用」�
 test('第四輪：QR 用通用網址（非東華帳號才進得了我們的說明頁），說明頁的按鈕指到東華網域網址並帶著原本的 s、k', () => {
   const gas = makeGas({ nowMs: NOW, serviceUrl: GOOGLE_DOMAIN_URL });
   const { bookId } = seed(gas);
-  const session = gas.as(TEACHER).call('startSession', bookId, { durationMin: 5, rotateSec: 20, lateAfterMin: 0 });
+  const session = gas.as(TEACHER).call('startSession', bookId, { rotateSec: 20, lateAfterMin: 0 });
   assert.equal(session.qrUrl, `${GOOGLE_GENERIC_URL}?s=${session.id}&k=${session.code}`);
 
+  // 第七輪：按鈕的網址多帶 from=switch（規格 5.6 第 10 點）
   for (const who of ['someone@gmail.com', '']) {
     const blocked = pageResult(gas.as(who).page({ s: session.id, k: session.code }));
     assert.equal(blocked.kind, 'unauthorized');
-    assert.equal(blocked.switchUrl, `${GOOGLE_SWITCH_URL}?s=${session.id}&k=${session.code}`);
+    assert.equal(blocked.switchUrl, `${GOOGLE_SWITCH_URL}?s=${session.id}&k=${session.code}&from=switch`);
     const plain = pageResult(gas.as(who).page({}));
     assert.equal(plain.kind, 'unauthorized');
-    assert.equal(plain.switchUrl, GOOGLE_SWITCH_URL);
+    assert.equal(plain.switchUrl, `${GOOGLE_SWITCH_URL}?from=switch`);
   }
   // 參數裡夾怪字元時不帶過去（不讓人拿這顆按鈕組出奇怪的網址）
   const odd = pageResult(gas.as('someone@gmail.com').page({ s: 'a b"><x', k: 'https://evil.example' }));
-  assert.equal(odd.switchUrl, GOOGLE_SWITCH_URL);
+  assert.equal(odd.switchUrl, `${GOOGLE_SWITCH_URL}?from=switch`);
   assert.equal(logRows(gas, '簽到').length, 0, '非東華帳號一筆都不記');
   assert.equal(scan(gas, 'S0000001', session).kind, 'success', '東華帳號照常簽到');
 });
@@ -484,11 +588,11 @@ test('第四輪：學生頁原始碼——非東華帳號有步驟說明與切�
 test('第五輪：清掉測試場次——只清測試用成績簿已結束的場次，真的課、還開著的場次、紀錄表都不動', () => {
   const { gas, bookId } = fresh();
   const demo = gas.as(TEACHER).call('createDemoBook');
+  // 第七輪：一門課一天一場，過了當天 24:00 由老師頁收起來
   const run = (id) => {
     const s = start(gas, id);
-    gas.advance(1000);
-    gas.as(TEACHER).call('closeSession', s.id);
-    gas.advance(60_000);
+    gas.advance(DAY);
+    gas.as(TEACHER).call('teacherBoot');
     return s;
   };
   const d1 = run(demo.id);
@@ -516,12 +620,8 @@ test('第五輪：清掉測試場次——只清測試用成績簿已結束的�
 
 // ───────── 第六輪（2026-11-24，Ted：「add english as bilingual version, add immediate update google sheet function, chk the performance to be more fast」） ─────────
 
-const sync = (gas, session) => gas.as(TEACHER).call('syncLive', session.id);
-const tick = (gas, session) => gas.as(TEACHER).call('teacherTick', session.id);
-const mark = (gas, session, sid, present) => gas.as(TEACHER).call('teacherMark', session.id, sid, present);
-const BLANKS = ['', '', '', '', '', '', '', ''];
 
-test('第六輪 即時寫入：掃完碼、老師頁背景同步一次，成績簿那一格就是 1；沒簽到的格子留白到結束才補 0', () => {
+test('第六輪 即時寫入：掃完碼、老師頁背景同步一次，成績簿那一格就是 1；沒簽到的格子一直留白', () => {
   const { gas, bookId, grade, col } = fresh();
   const before = without(grade(), col);
   const session = start(gas, bookId);
@@ -550,14 +650,14 @@ test('第六輪 即時寫入：掃完碼、老師頁背景同步一次，成績�
   assert.equal(logRows(gas, '寫入備份').length, backups, '沒有新簽到再同步，不寫也不多留備份');
 
   scan(gas, 'S0000005', session);
-  const closed = gas.as(TEACHER).call('closeSession', session.id);
-  assert.equal(closed.written, 'filled', closed.error);
+  const closed = collect(gas, session);
+  assert.equal(closed.written, 'live', closed.error);
   assert.equal(closed.error, '');
   assert.equal(closed.presentCount, 3);
-  assert.deepEqual(column(grade(), col), [1, 0, 1, 0, 1, 0, 0, 0], '結束時把還空著的補成 0、最後一位補成 1');
+  assert.deepEqual(column(grade(), col), [1, '', 1, '', 1, '', '', ''], '收起來時最後一位補成 1，其他空白不補 0');
   assert.equal(without(grade(), col), before);
   logRows(gas, '寫入備份').forEach((row) => assert.equal(row[6], '相符'));
-  assert.equal(sync(gas, session), null, '場次結束後背景同步不再做事');
+  assert.equal(sync(gas, session), null, '場次收起來後背景同步不再做事');
 });
 
 test('第六輪 即時寫入：點名進行中老師取消或補登，按鈕先回來、下一次背景同步就把那一格改好', () => {
@@ -587,15 +687,15 @@ test('第六輪 即時寫入：點名進行中老師取消或補登，按鈕先�
   assert.equal(grade()[2][col], 1, '沒掃碼、老師直接補登的人也寫入');
 
   mark(gas, session, 'S0000003', true);
-  const closed = gas.as(TEACHER).call('closeSession', session.id);
-  assert.equal(closed.written, 'filled', closed.error);
-  assert.deepEqual(column(grade(), col), [1, 1, 1, 0, 0, 0, 0, 0], '還沒輪到背景同步就結束，結束時一樣補齊');
+  const closed = collect(gas, session);
+  assert.equal(closed.written, 'live', closed.error);
+  assert.deepEqual(column(grade(), col), [1, 1, 1, '', '', '', '', ''], '還沒輪到背景同步就收起來，收的時候一樣補齊');
   mark(gas, session, 'S0000002', false);
-  assert.equal(grade()[2][col], 0, '結束之後老師再改，照舊當場只動那一格');
-  assert.deepEqual(column(grade(), col), [1, 0, 1, 0, 0, 0, 0, 0]);
+  assert.equal(grade()[2][col], 0, '收起來之後老師再改，照舊當場只動那一格');
+  assert.deepEqual(column(grade(), col), [1, 0, 1, '', '', '', '', '']);
 });
 
-test('第六輪 即時寫入：老師自己在試算表填的 1 保留；格子裡是別的內容就不覆蓋，結束時提醒', () => {
+test('第六輪 即時寫入：老師自己在試算表填的 1 保留；格子裡是別的內容就不覆蓋，收起來時提醒', () => {
   const { gas, bookId, grade, col } = fresh();
   const session = start(gas, bookId);
   scan(gas, 'S0000001', session);
@@ -610,10 +710,9 @@ test('第六輪 即時寫入：老師自己在試算表填的 1 保留；格子�
   assert.equal(grade()[3][col], '請假');
   assert.equal(tick(gas, session).syncPending, false, '寫不進去的那一格不會讓老師頁一直重試');
 
-  const closed = gas.as(TEACHER).call('closeSession', session.id);
-  assert.equal(closed.written, 'filled');
-  assert.deepEqual(column(grade(), col), [1, 1, '請假', 0, 0, 0, 0, 0]);
-  assert.equal(closed.keptManual, 1, '手動填的 1 保留，並告訴老師有幾格');
+  const closed = collect(gas, session);
+  assert.equal(closed.written, 'live');
+  assert.deepEqual(column(grade(), col), [1, 1, '請假', '', '', '', '', ''], '手動填的 1 保留，其他空白不補 0');
   assert.deepEqual(closed.mismatches, [4], '告訴老師是試算表第幾列');
   assert.match(closed.error, /1 格已經是別的內容/);
 
@@ -621,7 +720,7 @@ test('第六輪 即時寫入：老師自己在試算表填的 1 保留；格子�
   const backups = logRows(gas, '寫入備份').length;
   const marked = mark(gas, session, 'S0000003', false);
   assert.equal(grade()[3][col], '請假');
-  assert.equal(marked.written, 'filled', '擋下這一格不該把整場標成寫入失敗');
+  assert.equal(marked.written, 'live', '擋下這一格不該把整場標成寫入失敗');
   assert.deepEqual(marked.mismatches, [4]);
   assert.match(marked.error, /沒有覆蓋；紀錄已記下/);
   assert.equal(logRows(gas, '寫入備份').length, backups, '沒寫就不留備份');
@@ -634,10 +733,10 @@ test('第六輪（立霧複驗 #6）：結束後老師在成績簿加了一位�
   const { gas, bookId, grade, col } = fresh();
   const session = start(gas, bookId);
   scan(gas, 'S0000001', session);
-  gas.as(TEACHER).call('closeSession', session.id);
+  collect(gas, session);
   grade().push(['S0000009', '測試學生 9', '', '', '', '=SUM(C10:E10)']);
   const marked = mark(gas, session, 'S0000009', true);
-  assert.equal(marked.written, 'filled', marked.error);
+  assert.equal(marked.written, 'live', marked.error);
   assert.equal(grade()[9][col], 1);
   gas.advance(11 * 60_000);
   assert.equal(gas.as(TEACHER).call('sessionRoster', session.id).total, 9, '名冊快取只留 10 分鐘，之後老師頁看得到新加的人');
@@ -675,52 +774,50 @@ test('第六輪 即時寫入：名冊順序被重排，下一次同步照新的�
   assert.equal(tick(gas, session).syncPending, false);
   assert.equal(scan(gas, 'S0000006', session).kind, 'success', '即時寫入停了，簽到照常');
 
-  const closed = gas.as(TEACHER).call('closeSession', session.id);
-  assert.equal(closed.written, 'filled', '結束時重新讀一次成績簿，照最新的列把整欄寫完');
+  const closed = collect(gas, session);
+  assert.equal(closed.written, 'live', '收起來時重新讀一次成績簿，照最新的列寫完');
   const byId = Object.fromEntries(grade().slice(1).map((row) => [row[0], row[col]]));
   assert.deepEqual(byId, {
-    S0000001: 1, S0000002: 0, S0000003: 0, S0000004: 1, S0000005: 0, S0000006: 1, S0000007: 0, S0000008: 0,
+    S0000001: 1, S0000002: '', S0000003: '', S0000004: 1, S0000005: '', S0000006: 1, S0000007: '', S0000008: '',
   });
 });
 
-test('第六輪 即時寫入：當天欄開場前就有資料、或沒有當天欄，照舊不即時寫', () => {
-  const occupied = fresh();
-  occupied.grade()[2][occupied.col] = 1;
-  const first = start(occupied.gas, occupied.bookId);
-  assert.equal(first.live, false);
-  scan(occupied.gas, 'S0000001', first);
-  assert.equal(tick(occupied.gas, first).syncPending, false);
-  assert.equal(sync(occupied.gas, first), null);
-  assert.deepEqual(column(occupied.grade(), occupied.col), ['', 1, '', '', '', '', '', '']);
-  assert.equal(occupied.gas.as(TEACHER).call('closeSession', first.id).written, 'occupied');
-  assert.deepEqual(column(occupied.grade(), occupied.col), ['', 1, '', '', '', '', '', ''], '已有資料的欄結束時也不覆蓋');
-
-  const missing = fresh();
-  missing.grade()[0][missing.col] = '2026-01-01';
-  const second = start(missing.gas, missing.bookId);
-  assert.equal(second.live, false);
-  scan(missing.gas, 'S0000001', second);
-  assert.equal(sync(missing.gas, second), null);
-  assert.equal(missing.gas.as(TEACHER).call('closeSession', second.id).written, 'missing');
-});
-
-test('第六輪 即時寫入：同一天同一門課第二場，不會把第一場寫好的欄當成自己的', () => {
+test('第七輪（洄瀾驗收補）：即時寫入停掉之後，老師重新載入老師頁就再試一次，不必等到隔天', () => {
   const { gas, bookId, grade, col } = fresh();
-  const first = start(gas, bookId);
-  scan(gas, 'S0000001', first);
-  sync(gas, first);
-  gas.as(TEACHER).call('closeSession', first.id);
-  assert.deepEqual(column(grade(), col), [1, 0, 0, 0, 0, 0, 0, 0]);
+  const session = start(gas, bookId);
+  scan(gas, 'S0000001', session);
+  const app = gas.ctx.SpreadsheetApp;
+  const originalFlush = app.flush;
+  let swapped = false;
+  app.flush = () => {
+    if (!swapped) {
+      swapped = true;
+      const rows = grade();
+      [rows[1], rows[2]] = [rows[2], rows[1]];   // 寫入途中，正要寫的那一列被對調：這一次要被擋下來
+    }
+  };
+  const stopped = sync(gas, session);
+  app.flush = originalFlush;
+  assert.match(stopped.liveError, /重新整理這一頁會再試一次/);
+  assert.equal(grade().filter((row) => row[col] === 1).length, 0, '擋下來的那次一格都沒寫');
+  assert.equal(tick(gas, session).syncPending, false, '停著的時候不會一直重試');
 
-  gas.advance(10 * 60_000);
-  const second = start(gas, bookId);
-  assert.equal(second.live, false, '第二場開場時這一欄已經有資料');
-  scan(gas, 'S0000002', second);
-  const closed = gas.as(TEACHER).call('closeSession', second.id);
-  assert.equal(closed.written, 'occupied');
-  assert.equal(closed.upgradeCount, 1);
-  assert.deepEqual(column(grade(), col), [1, 0, 0, 0, 0, 0, 0, 0], '第二場不自動覆蓋，要老師按補簽');
+  scan(gas, 'S0000003', session);
+  const boot = gas.as(TEACHER).call('teacherBoot');
+  assert.equal(boot.openSessions.length, 1, '這一場還開著，沒有被收起來');
+  assert.equal(boot.openSessions[0].liveError, '');
+  assert.equal(tick(gas, session).syncPending, true, '重新載入之後又會去同步');
+  const synced = sync(gas, session);
+  assert.equal(synced.liveError, '');
+  const byId = Object.fromEntries(grade().slice(1).map((row) => [row[0], row[col]]));
+  assert.equal(byId.S0000001, 1);
+  assert.equal(byId.S0000003, 1);
+  assert.equal(Object.values(byId).filter((value) => value === 1).length, 2, '只有簽到的兩位是 1');
+  assert.equal(Object.values(byId).filter((value) => value === 0).length, 0, '沒有任何一格被寫成 0');
 });
+
+// 第六輪「當天欄開場前就有資料、或沒有當天欄，照舊不即時寫」「同一天第二場不把第一場的欄當成自己的」第七輪刪除：
+// 有當天欄就即時寫入（5.6 第 4 點）、同一天再按開始回到同一場（5.6 第 1 點）。新行為的測試在上面「第七輪 5.6-1／5.6-4」。
 
 test('第六輪 即時寫入：背景同步搶不到鎖就讓開（回 null），不卡住老師的操作', () => {
   const { gas, bookId, grade, col } = fresh();
@@ -760,8 +857,13 @@ test('第六輪 雙語：學生頁與老師頁的原始碼都同時有中文與�
     assert.ok(student.includes(zh), `學生頁少了「${zh}」`);
     assert.ok(student.includes(en), `學生頁少了「${en}」`);
   }
-  for (const [zh, en] of [['開始點名', 'Start roll call'], ['結束點名', 'End roll call'],
-    ['已簽到', 'Checked in'], ['成績簿即時更新', 'Gradebook live']]) {
+  for (const [zh, en] of [['開始點名', 'Start roll call'], ['之前的點名', 'Earlier roll calls'],
+    ['已簽到', 'Checked in'], ['成績簿即時更新', 'Gradebook live'], ['開始時間', 'Started at'],
+    ['這個連結是舊的', 'This link is out of date']]) {
+    if (zh === '這個連結是舊的') {
+      assert.ok(student.includes(zh) && student.includes(en), `學生頁少了「${zh}」`);
+      continue;
+    }
     assert.ok(teacher.includes(zh), `老師頁少了「${zh}」`);
     assert.ok(teacher.includes(en), `老師頁少了「${en}」`);
   }
@@ -799,7 +901,7 @@ test('第六輪 效能：每個動作碰 Google 服務的次數有上限（真�
   assert.ok(n.propsRead <= 1, `輪詢讀屬性 ${n.propsRead} 次`);
   assert.equal(n.propsWrite + n.cacheWrite + n.lock + n.flush, 0, `輪詢只讀不寫：${JSON.stringify(n)}`);
 
-  gas.as(TEACHER).call('closeSession', session.id);
+  collect(gas, session);
   used = gas.countCalls();
   gas.as(TEACHER).call('sessionRoster', session.id);
   n = used();
@@ -814,3 +916,231 @@ test('第六輪 效能：每個動作碰 Google 服務的次數有上限（真�
   assert.ok(n.flush <= 4, `改一位學生強制送出 ${n.flush} 次`);
 });
 
+// ───────── 第七輪（2026-11-24，Ted：「we can remove the end of presence … i think it is no need」；規格 5.6） ─────────
+
+test('第七輪 5.6-2：老師頁拿掉「開放幾分鐘」「延長」「結束點名」與倒數；輪詢 2 分鐘沒變化就退到 10 秒', () => {
+  const { gas } = fresh();
+  const teacher = gas.as(TEACHER).page({});
+  for (const gone of ['開放幾分鐘', '延長 2 分鐘', '結束點名', 'extendSession', 'closeSession', 'durationMin', 'countdown', '已結束的點名']) {
+    assert.ok(!teacher.includes(gone), `老師頁還有「${gone}」`);
+  }
+  assert.match(teacher, /IDLE_POLL_MS = 10000/);
+  assert.match(teacher, /IDLE_AFTER_MS = 2 \* 60 \* 1000/);
+  assert.match(teacher, /POLL_INTERVAL_MS = 2000/);
+  const boot = gas.as(TEACHER).call('teacherBoot');
+  assert.deepEqual(boot.defaults, { rotateSec: 20, lateAfterMin: 0 });
+});
+
+test('第七輪 5.6-7：舊版存的設定帶 durationMin 讀得出來；舊版老師頁送 durationMin 也照常開場', () => {
+  const { gas, bookId } = fresh();
+  gas.props.set('rollcall_options', JSON.stringify({ durationMin: 5, rotateSec: 60, lateAfterMin: 3 }));
+  assert.deepEqual(gas.as(TEACHER).call('teacherBoot').defaults, { rotateSec: 60, lateAfterMin: 3 });
+  const session = start(gas, bookId, { durationMin: 999, rotateSec: 0, lateAfterMin: 0 });
+  assert.equal(session.status, 'open');
+  assert.equal(session.closesAtMs, MIDNIGHT);
+  assert.deepEqual(JSON.parse(gas.props.get('rollcall_options')), { rotateSec: 0, lateAfterMin: 0 });
+});
+
+test('第七輪 5.6-7：上線前已結束的 occupied 舊場次照原樣顯示，補簽按鈕仍可用', () => {
+  const { gas, bookId, grade, col } = fresh();
+  const session = start(gas, bookId);
+  scan(gas, 'S0000001', session);
+  scan(gas, 'S0000002', session);
+  grade()[1][col] = 0;   // 舊版結束時看到欄已有資料：不寫，標 occupied
+  grade()[3][col] = 1;
+  const legacy = JSON.parse(gas.props.get('sess_' + session.id));
+  Object.assign(legacy, { status: 'closed', written: 'occupied', upgradeCount: 2, live: false, closesAtMs: NOW + 5 * 60_000 });
+  delete legacy.liveSig;
+  gas.props.set('sess_' + session.id, JSON.stringify(legacy));
+  gas.props.set('open_ids', '[]');
+  gas.props.set('recent_ids', JSON.stringify([session.id]));
+  gas.advance(10 * 60_000);
+
+  const view = gas.as(TEACHER).call('teacherBoot').closedSessions.find((s) => s.id === session.id);
+  assert.equal(view.written, 'occupied');
+  assert.equal(view.upgradeCount, 2);
+  assert.deepEqual(column(grade(), col), [0, '', 1, '', '', '', '', ''], '舊場次顯示時不會被收或改寫');
+  const topped = gas.as(TEACHER).call('applyTopUp', session.id);
+  assert.equal(topped.written, 'topped', topped.error);
+  assert.deepEqual(column(grade(), col), [1, 1, 1, '', '', '', '', '']);
+});
+
+test('第七輪 5.6-7：上線當下還開著的舊場次，照原本的 closesAtMs 過期後收起來，不補 0', () => {
+  const { gas, bookId, grade, col } = fresh();
+  grade()[3][col] = 1;   // 舊版判定「已有資料」、不即時寫的場次
+  const session = start(gas, bookId);
+  scan(gas, 'S0000001', session);
+  const legacy = JSON.parse(gas.props.get('sess_' + session.id));
+  Object.assign(legacy, { live: false, closesAtMs: NOW + 5 * 60_000 });
+  gas.props.set('sess_' + session.id, JSON.stringify(legacy));
+  gas.advance(6 * 60_000);
+  assert.equal(scan(gas, 'S0000002', session).kind, 'closed', '過了原本的時間就不收');
+  const view = gas.as(TEACHER).call('teacherBoot').closedSessions.find((s) => s.id === session.id);
+  assert.equal(view.written, 'live', view.error);
+  assert.deepEqual(column(grade(), col), [1, '', 1, '', '', '', '', '']);
+  const fresh2 = start(gas, bookId);
+  assert.notEqual(fresh2.id, session.id, '舊場次收起來之後，同一天可以再開一場');
+  assert.equal(fresh2.live, true);
+});
+
+test('第七輪 5.6-8：舊連結——有別的開著的場次回 stale（可輸入碼、不累計打錯）；完全沒有才回 closed', () => {
+  const { gas, bookId } = fresh();
+  const first = start(gas, bookId);
+  gas.setNow(NOW + DAY);
+  const second = start(gas, bookId);   // 收起昨天那一場、開今天的
+  assert.notEqual(second.id, first.id);
+
+  const old = scan(gas, 'S0000001', first);
+  assert.equal(old.kind, 'stale');
+  assert.match(old.message, /這個連結是舊的/);
+  assert.equal(scan(gas, 'S0000001', { id: 'no-such-session', code: 'AAAAAA' }).kind, 'stale', '不存在的場次也一樣');
+  for (let i = 0; i < 12; i++) assert.equal(scan(gas, 'S0000001', first).kind, 'stale');
+  assert.ok(![...gas.cache.keys()].some((key) => key.startsWith('wrong_code_')), '舊連結不累計打錯次數');
+  assert.equal(gas.as(mail('S0000001')).call('checkInByCode', second.code).kind, 'success', '輸入投影幕上的 6 碼就簽到');
+
+  const html = gas.as(mail('S0000002')).page({ s: first.id, k: first.code });
+  assert.match(html, /stale:\s*\{[^}]*allowManual: true/, '學生頁的 stale 畫面要顯示輸入框');
+  assert.equal(pageResult(html).kind, 'stale');
+
+  gas.setNow(NOW + 2 * DAY);
+  gas.as(TEACHER).call('teacherBoot');   // 今天那一場也收起來，現在一場都沒開
+  assert.equal(scan(gas, 'S0000003', first).kind, 'closed');
+  assert.equal(scan(gas, 'S0000003', second).kind, 'closed');
+});
+
+test('第七輪 5.6-10：from=switch 回來仍不是東華帳號 → switchFailed；from 是其他值當成沒帶', () => {
+  const gas = makeGas({ nowMs: NOW, serviceUrl: GOOGLE_DOMAIN_URL });
+  const { bookId } = seed(gas);
+  const session = gas.as(TEACHER).call('startSession', bookId, { rotateSec: 20, lateAfterMin: 0 });
+  for (const who of ['someone@gmail.com', '']) {
+    const failed = pageResult(gas.as(who).page({ s: session.id, k: session.code, from: 'switch' }));
+    assert.equal(failed.kind, 'unauthorized');
+    assert.equal(failed.switchFailed, true);
+    assert.equal(failed.switchUrl, `${GOOGLE_SWITCH_URL}?s=${session.id}&k=${session.code}&from=switch`, '按鈕仍在');
+    assert.equal(pageResult(gas.as(who).page({ from: 'switch' })).switchFailed, true, '不帶 s、k 也一樣');
+    for (const other of ['other', 'Switch', 'switch ', '']) {
+      const plain = pageResult(gas.as(who).page({ s: session.id, k: session.code, from: other }));
+      assert.equal(plain.kind, 'unauthorized');
+      assert.equal(plain.switchFailed, undefined, `from=${JSON.stringify(other)} 要當成沒帶`);
+    }
+    assert.equal(pageResult(gas.as(who).page({ s: session.id, k: session.code })).switchFailed, undefined);
+  }
+  const ok = pageResult(gas.as(mail('S0000001')).page({ s: session.id, k: session.code, from: 'switch' }));
+  assert.equal(ok.kind, 'success', '換成東華帳號回來就照常簽到');
+  assert.equal(ok.switchFailed, undefined);
+
+  const html = gas.as('someone@gmail.com').page({ s: session.id, k: session.code, from: 'switch' });
+  assert.ok(html.includes('Google 交給我們的還不是東華帳號'));
+  assert.ok(html.includes('請舉手，老師可以在名單直接幫你補登。也可以借同學的手機或用電腦登入學號@gms.ndhu.edu.tw，再輸入投影幕上的 6 碼。'));
+  assert.match(html, /switchFailed/);
+  assert.match(html, /lang="en"/);
+});
+
+test('第七輪 5.6-9：學生每一次請求記一行診斷 JSON；acct 三種值；輸出裡沒有 email、學號、姓名', () => {
+  const { gas, bookId, roster } = fresh();
+  const session = start(gas, bookId);
+  gas.logs.length = 0;
+  const ses = session.id.slice(0, 8);
+
+  scan(gas, 'S0000001', session);                                                    // qr ndhu success
+  gas.as('someone@gmail.com').page({ s: session.id, k: session.code });              // qr other
+  gas.as('').page({ s: session.id, k: session.code, from: 'switch' });               // qr none switch
+  gas.as('someone@gmail.com').page({});                                              // page other
+  gas.as(mail('S0000002')).page({});                                                 // page ndhu manual
+  gas.as(mail('S0000003')).call('checkInByCode', session.code);                      // code success
+  gas.as(mail('S0000004')).call('checkInByCode', session.code === 'AAAAAA' ? 'BBBBBB' : 'AAAAAA');  // code wrong
+  gas.as('').call('checkInByCode', session.code);                                    // code none
+  gas.as('someone@gmail.com').page({ s: 'a b"><x', k: 'x', from: 'evil' });          // 怪參數
+  gas.as(mail('S0000005')).page({ s: 'S0000005', k: 'AAAAAA' });                     // s 被填成學號（立霧複驗）：不能記下來
+
+  const lines = gas.logs.map((line) => JSON.parse(line)).filter((entry) => entry.ev === 'student');
+  assert.equal(lines.length, 10, '每一次請求一行');
+  lines.forEach((entry) => assert.deepEqual(Object.keys(entry), ['ev', 'via', 'kind', 'acct', 'from', 'ses']));
+  const brief = lines.map(({ via, kind, acct, from, ses: id }) => [via, kind, acct, from, id]);
+  assert.deepEqual(brief, [
+    ['qr', 'success', 'ndhu', '', ses],
+    ['qr', 'unauthorized', 'other', '', ses],
+    ['qr', 'unauthorized', 'none', 'switch', ses],
+    ['page', 'unauthorized', 'other', '', ''],
+    ['page', 'manual', 'ndhu', '', ''],
+    ['code', 'success', 'ndhu', '', ses],
+    ['code', 'wrong', 'ndhu', '', ''],
+    ['code', 'unauthorized', 'none', '', ''],
+    ['qr', 'unauthorized', 'other', '', ''],
+    ['qr', 'stale', 'ndhu', '', ''],
+  ]);
+
+  const all = gas.logs.join('\n');
+  assert.ok(!all.includes('@'), '診斷紀錄不得有 email');
+  assert.ok(!/gmail|ndhu\.edu/i.test(all));
+  for (const person of roster) {
+    assert.ok(!all.toUpperCase().includes(person.sid), `診斷紀錄出現學號 ${person.sid}`);
+    assert.ok(!all.includes(person.name), `診斷紀錄出現姓名 ${person.name}`);
+  }
+  assert.ok(!all.includes(session.id), '場次 ID 只記前 8 碼');
+});
+
+test('第七輪（立霧複驗）：先前不在名冊的人，老師把他加進成績簿之後重掃就簽得進去；還是不在名冊的人不會多記一筆', () => {
+  const { gas, bookId, grade, col } = fresh();
+  const session = start(gas, bookId);
+  assert.equal(scan(gas, 'S0000009', session).kind, 'notInRoster');
+  assert.equal(scan(gas, 'S0000010', session).kind, 'notInRoster');
+  assert.equal(scan(gas, 'S0000009', session).kind, 'notInRoster', '還沒加進名冊，重掃照舊');
+  const outsiders = () => logRows(gas, '簽到').filter((row) => row[6] === '不在名冊').length;
+  assert.equal(outsiders(), 2, '同場同人只記一次');
+
+  grade().push(['S0000009', '測試學生 9', '', '', '', '=SUM(C10:E10)']);   // 老師在成績簿補上這位（加簽）
+  const again = scan(gas, 'S0000009', session);
+  assert.equal(again.kind, 'success', '名冊補上之後重掃要簽得進去');
+  assert.equal(again.sid, 'S0000009');
+  assert.equal(scan(gas, 'S0000009', session).kind, 'duplicate');
+  assert.equal(scan(gas, 'S0000010', session).kind, 'notInRoster', '另一位還是不在名冊');
+  assert.equal(outsiders(), 2, '重掃沒有多記一筆不在名冊');
+
+  sync(gas, session);
+  assert.equal(grade()[9][col], 1, '補上的那位寫成 1');
+  assert.deepEqual(column(grade(), col).slice(0, 8), BLANKS, '其他人沒被動到');
+});
+
+test('第七輪（立霧複驗）：老師頁載入時，前面收場次把最舊的一場擠掉了，後面輪到它也不能讓整頁載不起來', () => {
+  const { gas, bookId } = fresh();
+  for (let i = 0; i < 13; i++) {
+    start(gas, bookId);
+    gas.advance(DAY);
+  }
+  // 現在「之前的點名」有 12 場、還有 1 場過期未收。把最舊那一場標成摘要待重寫。
+  const recent = JSON.parse(gas.props.get('recent_ids'));
+  assert.equal(recent.length, 12);
+  const oldestId = recent[recent.length - 1];
+  const oldest = JSON.parse(gas.props.get('sess_' + oldestId));
+  oldest.logPending = true;
+  gas.props.set('sess_' + oldestId, JSON.stringify(oldest));
+
+  const boot = gas.as(TEACHER).call('teacherBoot');
+  assert.equal(boot.openSessions.length, 0, '過期的那一場收起來了');
+  assert.equal(boot.closedSessions.length, 12);
+  assert.ok(!boot.closedSessions.some((view) => view.id === oldestId), '最舊的一場被擠掉');
+});
+
+test('第七輪 5.6-6／7（立霧複驗）：舊版結束的 filled、topped 場次，老師改人仍然只改那一格', () => {
+  const { gas, bookId, grade, col } = fresh();
+  const session = start(gas, bookId);
+  scan(gas, 'S0000001', session);
+  collect(gas, session);
+  const asOld = (written) => {
+    const stored = JSON.parse(gas.props.get('sess_' + session.id));
+    stored.written = written;
+    gas.props.set('sess_' + session.id, JSON.stringify(stored));
+  };
+  asOld('filled');
+  const before = without(grade(), col);
+  assert.equal(mark(gas, session, 'S0000003', true).error, '');
+  assert.deepEqual(column(grade(), col), [1, '', 1, '', '', '', '', '']);
+  asOld('topped');
+  mark(gas, session, 'S0000003', false);
+  assert.deepEqual(column(grade(), col), [1, '', 0, '', '', '', '', ''], '老師取消寫 0，其他格子不動');
+  asOld('occupied');
+  mark(gas, session, 'S0000004', true);
+  assert.deepEqual(column(grade(), col), [1, '', 0, '', '', '', '', ''], 'occupied 的舊場次不自動寫，照舊給補簽');
+  assert.equal(without(grade(), col), before, '其他欄一格都沒動');
+});

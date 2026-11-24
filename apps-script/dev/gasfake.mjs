@@ -189,6 +189,7 @@ export function makeGas({ nowMs, serviceUrl = 'http://127.0.0.1:8918/', effectiv
   const folders = new Map();
   const files = new Map();
   const cache = new Map();
+  const logs = [];
   const mimeType = 'application/vnd.google-apps.spreadsheet';
   let bookSequence = 0;
   let folderSequence = 0;
@@ -380,14 +381,15 @@ export function makeGas({ nowMs, serviceUrl = 'http://127.0.0.1:8918/', effectiv
       createTemplateFromFile: (name) => makeTemplate(context, name),
       createHtmlOutput: makeOutput,
     },
-    console,
+    // console.log 收進 logs（學生請求的診斷紀錄，規格 5.6 第 9 點），測試才看得到、也不洗版。
+    console: { ...console, log: (...args) => { logs.push(args.map(String).join(' ')); } },
   });
 
   for (const filename of ['Logic.gs', 'Code.gs']) {
     vm.runInContext(readFileSync(resolve(APP_DIR, filename), 'utf8'), context, { filename });
   }
   return {
-    ctx: context, props, books, cache, calls,
+    ctx: context, props, books, cache, calls, logs,
     now,
     // 把計數歸零，回傳一個「到目前為止用了幾次」的讀數函式。
     countCalls() {

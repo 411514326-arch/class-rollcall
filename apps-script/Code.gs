@@ -1,5 +1,7 @@
-// 第七輪起沒有「開放幾分鐘」：場次開到當天台北 24:00（規格 5.6 第 2 點）。舊的已存設定裡的 durationMin 讀到就略過。
-const DEFAULT_OPTIONS_ = { rotateSec: 20, lateAfterMin: 0 };
+// 第八輪加回「開放幾分鐘」（規格 5.7 第 1 點）：durationMin 0＝不限（開到當天台北 24:00），1–180＝分鐘數。
+const DEFAULT_OPTIONS_ = { durationMin: 10, rotateSec: 20, lateAfterMin: 0 };
+// 收場次時離結束不到這麼久，先等晚到的簽到落地再讀紀錄（規格 5.7 第 5 點）。
+const SETTLE_MS_ = 2500;
 // 指令碼屬性的快照：一次執行（一個網頁請求或一次老師操作）只讀一次，之後都從這裡拿。
 // 讀寫屬性每次約 0.05–0.15 秒（2026-11-24 實測），老師頁開機原本要讀三十幾次。
 // 等過鎖、睡過、或隔了一段時間要再確認場次狀態之前，先呼叫 staleProps_() 讓它重讀。
@@ -178,8 +180,8 @@ function startSession(bookId, opts) {
   return locked_(() => {
     const course = courseCatalog_().courses.find(item => item.id === bookId);
     if (!course) throw new Error(bi_('請選擇成績簿清單中的課程。', 'Choose a course from the gradebook list.'));
-    // 一門課一天一場（規格 5.6 第 1 點）：今天已經開著就回到那一場（沿用原本的 QR 秒數與遲到分鐘）；
-    // 昨天以前的、或已經過期的，先收起來再開新的。
+    // 一門課一天一場（規格 5.6 第 1 點、5.7 第 6 點）：今天已經開著、時間沒到就回到那一場（設定不變）；
+    // 昨天以前的、或時間已經到了的，先收起來。今天的那一場已經收起來了，就重新打開它，不另開新的。
     const existing = openSessions_().find(s => s.bookId === bookId);
     if (existing) {
       if (existing.date === taipeiDate_(Date.now()) && sessionPhase_(existing, Date.now()) === 'open') {
@@ -187,6 +189,8 @@ function startSession(bookId, opts) {
       }
       collectSessionLocked_(existing);
     }
+    const today = recentSessions_().find(s => s.bookId === bookId && s.date === taipeiDate_(Date.now()));
+    if (today) return reopenSessionLocked_(today, settings);
 
     const log = logBook_(true);
     const now = Date.now();
@@ -213,7 +217,8 @@ function startSession(bookId, opts) {
       bookName: course.name,
       date,
       openedAtMs: now,
-      closesAtMs: taipeiDayEndMs_(now),
+      closesAtMs: closesAtFor_(now, settings.durationMin),
+      durationMin: settings.durationMin,
       rotateSec: settings.rotateSec,
       lateAfterMin: settings.lateAfterMin,
       secret: Utilities.getUuid() + Utilities.getUuid(),
@@ -245,7 +250,12 @@ function teacherTick(sessionId) {
   requireTeacher_();
   const session = requiredSession_(sessionId);
   if (sessionPhase_(session, Date.now()) === 'expired') {
-    return locked_(() => collectSessionLocked_(requiredSession_(sessionId)));
+    return locked_(() => {
+      // 立霧複驗 #1（第八輪）：排鎖的這段時間，別的分頁可能已經把它收起來又重新打開了（同一個 ID）。
+      // 拿到鎖之後用最新的狀態再判一次，還是過期才收，不然會把剛重新打開的場次關掉。
+      const fresh = requiredSession_(sessionId);
+      return sessionPhase_(fresh, Date.now()) === 'expired' ? collectSessionLocked_(fresh) : sessionView_(fresh);
+    });
   }
   return sessionView_(session);
 }
@@ -308,7 +318,78 @@ function liveSync_(session) {
   return summary_(roster, present).present;
 }
 
-// 第七輪拿掉 extendSession、closeSession：沒有時間限制、也沒有結束按鈕（規格 5.6 第 2 點）。
+// 第八輪加回（規格 5.7 第 3、4、8 點）。第七輪拿掉過，因為那時結束會補 0、擋住晚到的人；現在結束只是不再收新的簽到。
+function extendSession(sessionId, minutes) {
+  requireTeacher_();
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 180) {
+    throw new Error(bi_('延長時間請輸入 1 到 180 分鐘。', 'Extension must be 1 to 180 minutes.'));
+  }
+  return locked_(() => {
+    const session = requiredSession_(sessionId);
+    if (sessionPhase_(session, Date.now()) !== 'open') return collectSessionLocked_(session);
+    // 不限時間的場次本來就開到 24:00，沒有可以延長的。
+    if (!(session.durationMin > 0)) return sessionView_(session);
+    session.closesAtMs = Math.min(session.closesAtMs + minutes * 60000, taipeiDayEndMs_(session.openedAtMs));
+    finishSessionUpdate_(session);
+    return sessionView_(session);
+  });
+}
+
+// 收場次的函式會把結束時間設成現在、狀態存成 closed（從這一刻起學生端拒收），等 2.5 秒再做最後一次同步。
+function closeSession(sessionId) {
+  requireTeacher_();
+  return locked_(() => collectSessionLocked_(requiredSession_(sessionId)));
+}
+
+// 今天這門課已經收起來的那一場，重新打開（規格 5.7 第 6 點）。呼叫的人要先拿到指令碼鎖。
+// 簽到紀錄與重複掃的判斷都跟著場次 ID 走，所以之前簽到的人都還在；換一把新的 secret，拍下來的舊 QR 不會又能用。
+function reopenSessionLocked_(session, settings) {
+  const now = Date.now();
+  const grade = readGrade_(session.bookId, session.date);
+  const roster = rosterFromRows_(grade.rows);
+  const initial = planColumnWrite_(grade.header, grade.rows, session.date, {});
+  const warnings = [];
+  // 不出「今天這欄已經有資料」：那些資料就是這一場剛才寫的。
+  if (initial.kind === 'missing') {
+    warnings.push(bi_('成績簿沒有今天這一欄，照樣可以點名，結果只留在紀錄表。',
+      'The gradebook has no column for today. Roll call still works; results stay in the roll-call log.'));
+  }
+  if (roster.dup.length) {
+    warnings.push(bi_('名冊有重複學號，簽到與寫入以第一筆為準。',
+      'The roster has duplicate student IDs. Check-ins and writes use the first one.'));
+  }
+  Object.assign(session, {
+    status: 'open',
+    closesAtMs: closesAtFor_(now, settings.durationMin),
+    durationMin: settings.durationMin,
+    rotateSec: settings.rotateSec,
+    lateAfterMin: settings.lateAfterMin,
+    secret: Utilities.getUuid() + Utilities.getUuid(),
+    reopenedAtMs: now,
+    written: '',
+    error: '',
+    mismatches: [],
+    upgradeCount: 0,
+    rosterCount: roster.list.length,
+    warning: warnings.join('\n'),
+    live: initial.kind !== 'missing',
+    // 立霧複驗 #7：清掉指紋，重新打開後第一次輪詢就核對一次成績簿（老師可能在中間動過那一欄）；
+    // 已經是 1 的格子不會重寫。場次列待更新的旗標跟兩份清單一起存，中途斷掉時下次開老師頁會補。
+    liveSig: '',
+    logPending: true,
+    liveStopped: false,
+    liveFails: 0,
+    liveError: '',
+  });
+  storeSession_(session, {
+    open_ids: JSON.stringify(idList_('open_ids').filter(id => id !== session.id).concat(session.id)),
+    recent_ids: JSON.stringify(idList_('recent_ids').filter(id => id !== session.id)),
+    rollcall_options: JSON.stringify(settings),
+  });
+  cacheRoster_(session, roster.list);
+  finishSessionUpdate_(session);
+  return sessionView_(session);
+}
 
 function sessionRoster(sessionId) {
   requireTeacher_();
@@ -570,21 +651,31 @@ function courseCatalog_() {
 }
 
 function options_(opts) {
-  // 舊版存的設定與舊版老師頁送來的參數可能帶 durationMin：不再使用，直接略過。
-  const settings = Object.assign({}, DEFAULT_OPTIONS_, opts);
-  const { rotateSec, lateAfterMin } = settings;
+  // 第 6 版的老師頁（分頁開著跨過上線）送來的設定沒有 durationMin：當成不限，跟那一頁畫面上講的一致（規格 5.7 第 1 點）。
+  const settings = Object.assign({}, DEFAULT_OPTIONS_, { durationMin: 0 }, opts);
+  const { durationMin, rotateSec, lateAfterMin } = settings;
+  if (!Number.isInteger(durationMin) || durationMin < 0 || durationMin > 180) {
+    throw new Error(bi_('開放時間請選「不限」或輸入 1 到 180 分鐘。', 'Choose “No limit” or enter 1 to 180 minutes.'));
+  }
   if (![0, 20, 60].includes(rotateSec)) {
     throw new Error(bi_('請選擇 QR 的輪換秒數。', 'Choose how often the QR refreshes.'));
   }
   if (!Number.isSafeInteger(lateAfterMin) || lateAfterMin < 0) {
     throw new Error(bi_('遲到分鐘數請輸入非負整數。', 'Late-after minutes must be 0 or a positive whole number.'));
   }
-  return { rotateSec, lateAfterMin };
+  return { durationMin, rotateSec, lateAfterMin };
 }
 
+// 老師頁表單的預設值。第 6 版存的設定沒有 durationMin，表單就顯示預設的 10 分鐘。
 function readOptions_() {
   const saved = prop_('rollcall_options');
-  return saved ? options_(JSON.parse(saved)) : Object.assign({}, DEFAULT_OPTIONS_);
+  if (!saved) return Object.assign({}, DEFAULT_OPTIONS_);
+  try {
+    return options_(Object.assign({ durationMin: DEFAULT_OPTIONS_.durationMin }, JSON.parse(saved)));
+  } catch (err) {
+    // 存著的設定讀不懂就用預設值，不能讓老師頁載不起來。
+    return Object.assign({}, DEFAULT_OPTIONS_);
+  }
 }
 
 function idList_(key) {
@@ -785,7 +876,12 @@ function sessionView_(s, count) {
   }
   return {
     id: s.id, bookId: s.bookId, bookName: s.bookName, date: s.date,
-    openedAtMs: s.openedAtMs, closesAtMs: s.closesAtMs, serverNowMs: now,
+    // 立霧複驗 #8：伺服器時間在讀完紀錄之後才取，投影頁的倒數才不會比伺服器多出那幾百毫秒。
+    openedAtMs: s.openedAtMs, closesAtMs: s.closesAtMs, serverNowMs: Date.now(),
+    // 第 6 版開的場次沒有 durationMin，當成不限（規格 5.7）。
+    durationMin: s.durationMin || 0,
+    // 今天收起來的場次可以「重新開放點名」（規格 5.7 第 6 點）。
+    canReopen: s.status === 'closed' && s.date === taipeiDate_(now),
     rotateSec: s.rotateSec, lateAfterMin: s.lateAfterMin, code,
     qrUrl: open && base ? base + join + 's=' + encodeURIComponent(s.id) + '&k=' + encodeURIComponent(code) : '',
     status: s.status, written: s.written, rosterCount: s.rosterCount, presentCount,
@@ -935,9 +1031,10 @@ function recordWrongCode_(id, sid) {
   return count + 1 > 10;
 }
 
-// 把過期的場次收起來（第七輪取代原本的「結束點名」，規格 5.6 第 5 點）。呼叫的人要先拿到指令碼鎖。
-// 過了當天台北 24:00 的場次才會走到這裡：狀態改 closed、照即時寫入同一套規則做最後一次同步
-// （出席→1、老師取消→0，其他格子不動，不補 0、不睡 2.5 秒），再把人數與結果寫回「場次」那一列。
+// 把過期的場次收起來（規格 5.6 第 5 點、5.7 第 2、4、5 點）。呼叫的人要先拿到指令碼鎖。
+// 時間到、老師按結束、或過了當天台北 24:00 的場次會走到這裡：狀態改 closed、照即時寫入同一套規則做最後一次同步
+// （出席→1、老師取消→0，其他格子不動，不補 0），再把人數與結果寫回「場次」那一列。
+// 剛結束（離 closesAtMs 不到 2.5 秒）就先等晚到的簽到落地；隔天才收的不等。
 // 重複呼叫不重複寫：已經 closed 就只補場次摘要。
 function collectSessionLocked_(session) {
   if (session.status !== 'open') {
@@ -949,6 +1046,10 @@ function collectSessionLocked_(session) {
   const open = idList_('open_ids').filter(id => id !== session.id);
   const recent = [session.id].concat(idList_('recent_ids').filter(id => id !== session.id));
   writeAttempt_(session, () => {
+    // 簽到不排鎖：結束前一瞬間通過檢查的那一列可能晚一點才寫進紀錄表（規格 5.7 第 5 點）。
+    // 狀態已經存成 closed（writeAttempt_ 一開頭就存），這段時間不會再有新的簽到進來。
+    const settle = session.closesAtMs + SETTLE_MS_ - Date.now();
+    if (settle > 0) Utilities.sleep(Math.min(settle, SETTLE_MS_));
     const log = sessionLogBook_(session);
     const checkins = readCheckins_(session, log);
     const present = presentSet_(checkins);

@@ -19,6 +19,7 @@ const rpcFunctions = new Set([
   'checkInByCode', 'teacherBoot', 'saveGradeFolder', 'startSession', 'teacherTick',
   'sessionRoster', 'teacherMark', 'applyTopUp',
   'createDemoBook', 'setup', 'clearTestSessions', 'syncLive',
+  'extendSession', 'closeSession',
 ]);
 
 function send(res, code, contentType, body) {

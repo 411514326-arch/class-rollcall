@@ -31,6 +31,12 @@ function taipeiDayEndMs_(nowMs) {
   return local - (((local % DAY_MS) + DAY_MS) % DAY_MS) + DAY_MS - TAIPEI_OFFSET_MS;
 }
 
+// 第八輪（規格 5.7 第 1 點）：durationMin 0＝不限，開到當天台北 24:00；1–180＝開這麼多分鐘，最多到 24:00。
+function closesAtFor_(nowMs, durationMin) {
+  const dayEnd = taipeiDayEndMs_(nowMs);
+  return durationMin > 0 ? Math.min(nowMs + durationMin * 60000, dayEnd) : dayEnd;
+}
+
 function windowIndex_(nowMs, openedAtMs, rotateSec) {
   return rotateSec <= 0 ? 0 : Math.max(0, Math.floor((nowMs - openedAtMs) / (rotateSec * 1000)));
 }

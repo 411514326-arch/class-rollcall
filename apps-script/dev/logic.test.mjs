@@ -54,6 +54,7 @@ function loadLogic() {
       taipeiDate_: typeof taipeiDate_ !== 'undefined' ? taipeiDate_ : undefined,
       taipeiTime_: typeof taipeiTime_ !== 'undefined' ? taipeiTime_ : undefined,
       taipeiDayEndMs_: typeof taipeiDayEndMs_ !== 'undefined' ? taipeiDayEndMs_ : undefined,
+      closesAtFor_: typeof closesAtFor_ !== 'undefined' ? closesAtFor_ : undefined,
       windowIndex_: typeof windowIndex_ !== 'undefined' ? windowIndex_ : undefined,
       codeFromBytes_: typeof codeFromBytes_ !== 'undefined' ? codeFromBytes_ : undefined,
       codeFor_: typeof codeFor_ !== 'undefined' ? codeFor_ : undefined,
@@ -152,6 +153,21 @@ test('taipeiDate_ 與 taipeiTime_：個位數月日時分秒固定補零', () =>
   const ms = Date.UTC(2026, 0, 5, 1, 2, 3, 0); // 2026-01-05T01:02:03.000Z -> 台北 09:02:03
   assert.equal(logic.taipeiDate_(ms), '2026-01-05');
   assert.equal(logic.taipeiTime_(ms), '09:02:03');
+});
+
+// ============================================================================
+// 3a. closesAtFor_（第八輪，規格 5.7 第 1 點；洄瀾寫）
+// ============================================================================
+test('closesAtFor_：0＝不限，開到台北 24:00；有分鐘數就開那麼久；超過 24:00 停在 24:00', () => {
+  const tenAm = Date.UTC(2026, 10, 18, 2, 0, 0);        // 台北 2026-11-18 10:00
+  const midnight = Date.UTC(2026, 10, 18, 16, 0, 0);    // 台北 2026-11-19 00:00
+  assert.equal(logic.closesAtFor_(tenAm, 0), midnight);
+  assert.equal(logic.closesAtFor_(tenAm, 10), tenAm + 10 * 60_000);
+  assert.equal(logic.closesAtFor_(tenAm, 180), tenAm + 180 * 60_000);
+  const lateNight = midnight - 5 * 60_000;              // 台北 23:55
+  assert.equal(logic.closesAtFor_(lateNight, 10), midnight, '23:55 開 10 分鐘，停在 24:00');
+  assert.equal(logic.closesAtFor_(lateNight, 5), midnight);
+  assert.equal(logic.closesAtFor_(lateNight, 4), midnight - 60_000);
 });
 
 // ============================================================================

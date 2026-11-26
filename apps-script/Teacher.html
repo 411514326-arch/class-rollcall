@@ -58,6 +58,7 @@
       font-weight: 650;
     }
     button.primary { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
+    button.end { color: var(--alert); }
     button:disabled { cursor: default; opacity: .55; }
     button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
     label { display: grid; gap: .25rem; font-weight: 600; }
@@ -88,8 +89,9 @@
     }
     #qr { display: block; width: 100%; height: auto; image-rendering: pixelated; }
     #readout { text-align: center; }
-    #code, #started { font-variant-numeric: tabular-nums; line-height: 1.05; }
+    #code, #countdown, #started { font-variant-numeric: tabular-nums; line-height: 1.05; }
     #code { font-family: ui-monospace, monospace; font-size: clamp(2.25rem, 7vw, 5.6rem); font-weight: 750; letter-spacing: .06em; }
+    #countdown { font-size: clamp(2rem, 5vw, 4rem); font-weight: 650; margin: .5rem 0 0; }
     #started { font-size: clamp(1.1rem, 2.5vw, 1.75rem); font-weight: 650; margin: .5rem 0; }
     #attendance { font-size: clamp(1.1rem, 2.5vw, 1.75rem); font-weight: 700; font-variant-numeric: tabular-nums; }
     #live-status { font-size: clamp(.95rem, 1.9vw, 1.35rem); margin-top: .35rem; }
@@ -140,6 +142,22 @@
           <select id="course" required></select>
         </label>
         <div class="columns">
+          <div class="stack">
+            <label><span class="label-text">開放幾分鐘 <span class="en" lang="en">Open for</span></span>
+              <select id="duration">
+                <option value="5">5 分鐘 · 5 min</option>
+                <option value="10" selected>10 分鐘 · 10 min</option>
+                <option value="15">15 分鐘 · 15 min</option>
+                <option value="30">30 分鐘 · 30 min</option>
+                <option value="60">60 分鐘 · 60 min</option>
+                <option value="0">不限（到 24:00） · No limit</option>
+                <option value="custom">自訂 · Custom</option>
+              </select>
+            </label>
+            <label id="custom-label" hidden><span class="label-text">自訂分鐘數（1–180） <span class="en" lang="en">Custom minutes (1–180)</span></span>
+              <input type="number" id="custom-duration" min="1" max="180" value="10">
+            </label>
+          </div>
           <label><span class="label-text">QR 多久換一次 <span class="en" lang="en">QR refreshes every</span></span>
             <select id="rotation">
               <option value="0">不換 · Never</option>
@@ -185,6 +203,7 @@
         </div>
         <div id="readout">
           <p id="code" aria-label="手動簽到碼 Manual check-in code"></p>
+          <p id="countdown" role="timer" aria-label="剩餘時間 Time left" hidden></p>
           <p id="started"></p>
           <p id="attendance"></p>
           <p id="live-status" hidden></p>
@@ -193,12 +212,15 @@
         </div>
       </div>
       <div id="closed" class="card stack" hidden>
-        <h3>之前的點名 <span class="en" lang="en">Earlier roll call</span></h3>
+        <h3>點名已結束 <span class="en" lang="en">Roll call closed</span></h3>
         <p id="closed-attendance"></p>
         <p id="write-result" role="status"></p>
         <p id="write-error" class="problem" role="alert" hidden></p>
       </div>
       <div class="actions">
+        <button type="button" id="extend" hidden>延長 2 分鐘 <span class="en" lang="en">Add 2 min</span></button>
+        <button type="button" id="end" class="end" hidden>結束點名 <span class="en" lang="en">End roll call</span></button>
+        <button type="button" id="reopen" class="primary" hidden>重新開放點名 <span class="en" lang="en">Reopen roll call</span></button>
         <button type="button" id="top-up" class="primary" hidden></button>
         <button type="button" id="show-roster" aria-expanded="false" aria-controls="roster">看名單 <span class="en" lang="en">View roster</span></button>
       </div>
@@ -254,6 +276,7 @@
     let pollError = false;
     let lastPresent = null;
     let lastChangeAt = performance.now();
+    let clockAt = 0;
     let qrUrl = '';
     let qrMatrix = null;
     let qrReady = false;
@@ -306,9 +329,36 @@
       }));
     }
 
+    const DURATION_PRESETS = [0, 5, 10, 15, 30, 60];
     function showOptions(defaults) {
+      const minutes = Number(defaults.durationMin) || 0;
+      byId('duration').value = DURATION_PRESETS.includes(minutes) ? String(minutes) : 'custom';
+      if (minutes > 0) byId('custom-duration').value = minutes;
       byId('rotation').value = defaults.rotateSec;
       byId('late').value = defaults.lateAfterMin;
+      toggleCustomDuration();
+    }
+
+    function toggleCustomDuration() {
+      const isCustom = byId('duration').value === 'custom';
+      byId('custom-label').hidden = !isCustom;
+      byId('custom-duration').disabled = !isCustom;
+      byId('custom-duration').required = isCustom;
+    }
+
+    // 開場與「重新開放點名」都用首頁表單目前的設定（規格 5.7 第 6 點）。
+    // 「重新開放點名」不經過表單的必填檢查，自訂分鐘留空會變成 Number('')＝0（不限），所以在這裡擋（立霧複驗 #8）。
+    function currentOptions() {
+      const duration = byId('duration').value;
+      const custom = Number(byId('custom-duration').value);
+      if (duration === 'custom' && (byId('custom-duration').value.trim() === '' || !Number.isInteger(custom) || custom < 1 || custom > 180)) {
+        throw new Error('自訂分鐘數請輸入 1 到 180。\nCustom minutes must be 1 to 180.');
+      }
+      return {
+        durationMin: duration === 'custom' ? custom : Number(duration),
+        rotateSec: Number(byId('rotation').value),
+        lateAfterMin: Number(byId('late').value)
+      };
     }
 
     async function loadHome(selectedId) {
@@ -393,10 +443,22 @@
       drawQR();
     }
 
-    // 沒有倒數了：投影頁顯示這一場的開始時間（台北時間）。
+    // 投影頁：設了分鐘數就大字倒數，不限就寫「開到今天 24:00」；兩種都顯示開始時間（台北時間，規格 5.7 第 7 點）。
     function showStarted(session) {
       const time = taipeiClock.format(new Date(session.openedAtMs));
-      setBi(byId('started'), '開始時間 ' + time, 'Started at ' + time);
+      if (session.durationMin > 0) setBi(byId('started'), '開始時間 ' + time, 'Started at ' + time);
+      else setBi(byId('started'), '開始時間 ' + time + '・開到今天 24:00', 'Started at ' + time + ' · open until midnight');
+    }
+
+    function updateClock() {
+      const countdown = byId('countdown');
+      const timed = active?.status === 'open' && active.durationMin > 0;
+      countdown.hidden = !timed;
+      if (!timed) return;
+      const estimatedNow = active.serverNowMs + performance.now() - clockAt;
+      const seconds = Math.max(0, Math.ceil((active.closesAtMs - estimatedNow) / 1000));
+      const display = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
+      if (countdown.textContent !== display) countdown.textContent = display;
     }
 
     function setRosterVisible(visible) {
@@ -468,6 +530,7 @@
     function showSession(session) {
       const switching = active?.id !== session.id || active?.status !== session.status;
       active = session;
+      clockAt = performance.now();
       if (session.presentCount !== lastPresent) {
         lastPresent = session.presentCount;
         lastChangeAt = performance.now();
@@ -482,6 +545,9 @@
       byId('projection').hidden = !isOpen || rosterVisible;
       byId('closed').hidden = isOpen;
       byId('top-up').hidden = isOpen || session.written !== 'occupied' || !session.upgradeCount;
+      byId('extend').hidden = !isOpen || !(session.durationMin > 0);
+      byId('end').hidden = !isOpen;
+      byId('reopen').hidden = isOpen || !session.canReopen;
       notice('warning', isOpen ? session.warning : '');
 
       const attendance = ['已簽到 ' + session.presentCount + '／名冊 ' + session.rosterCount,
@@ -492,9 +558,11 @@
         byId('code').textContent = session.code;
         updateQR(session.qrUrl);
         showStarted(session);
+        updateClock();
         syncInBackground();
         return;
       }
+      updateClock();
 
       byId('code').textContent = '';
       setBi(byId('closed-attendance'), ...attendance);
@@ -548,15 +616,23 @@
       await rpc('clearTestSessions');
       await loadHome();
     }));
+    byId('duration').addEventListener('change', toggleCustomDuration);
     byId('start-form').addEventListener('submit', event => {
       event.preventDefault();
       action(async () => {
-        showSession(await rpc('startSession', byId('course').value, {
-          rotateSec: Number(byId('rotation').value),
-          lateAfterMin: Number(byId('late').value)
-        }));
+        showSession(await rpc('startSession', byId('course').value, currentOptions()));
       });
     });
+    byId('extend').addEventListener('click', () => action(async () => {
+      showSession(await rpc('extendSession', active.id, 2));
+    }));
+    // 結束不補 0，同一天按「重新開放點名」就能再打開，所以不另外問「確定嗎」（規格 5.7 第 4 點）。
+    byId('end').addEventListener('click', () => action(async () => {
+      showSession(await rpc('closeSession', active.id));
+    }));
+    byId('reopen').addEventListener('click', () => action(async () => {
+      showSession(await rpc('startSession', active.bookId, currentOptions()));
+    }));
     byId('folder-form').addEventListener('submit', event => {
       event.preventDefault();
       action(async () => {
@@ -610,6 +686,7 @@
     });
 
     window.addEventListener('resize', drawQR);
+    setInterval(updateClock, 250);
     // 上一次 teacherTick 回來後隔 POLL_INTERVAL_MS 再打下一次，不會重疊；跳過的輪次也照樣排下一輪。
     async function pollTick() {
       if (working || active?.status !== 'open') return;

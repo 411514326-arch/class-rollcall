@@ -1380,3 +1380,11 @@ test('第八輪（立霧複驗 #8）：老師頁「重新開放點名」不經�
   assert.match(teacher, /byId\('custom-duration'\)\.value\.trim\(\) === ''/);
   assert.match(teacher, /custom < 1 \|\| custom > 180/);
 });
+
+test('改善學生簽到頁面的操作提示：頁面要清楚說明需輸入學號及 6 碼驗證碼', () => {
+  const { gas, bookId } = fresh();
+  const session = start(gas, bookId);
+  const student = gas.as(mail('S0000001')).page({ s: session.id, k: session.code });
+  assert.match(student, /請輸入學號/);
+  assert.match(student, /老師提供的 6 碼驗證碼/);
+});
